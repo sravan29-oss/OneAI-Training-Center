@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { Link, NavLink, Navigate, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { ArrowRight, Check, ChevronDown, ClipboardCheck, Code2, Languages, Layers, Menu, Sparkles, X } from 'lucide-react';
 import { formatDate, send, useAction, useData, type Certificate, type Course, type Role, type Session } from './api';
@@ -14,15 +14,19 @@ const benefits = [
   { title: 'Build a final project', body: 'Use the tools from class to solve a problem, test the results, and present your work.', Icon: Code2 },
 ];
 function Curriculum() {
-  const { user } = useAuth();
   const courses = useData<Course[]>('/courses');
-  return <Data query={courses}>{items => items.length ? <div className="stack">{items.map(course => <div className="stack" key={course.id}>
+  return <Data query={courses}>{items => items.length ? <div className="stack">{items.map(course => <PublicCourseOverview key={course.id} course={course} />)}</div> : <Empty>No courses available yet. New training programs will be announced soon.</Empty>}</Data>;
+}
+
+function PublicCourseOverview({ course, detail = false }: { course: Course; detail?: boolean }) {
+  const { user } = useAuth();
+  return <div className="stack">
     <article className="card public-curriculum-card" id={'course-' + course.id}>
       <div className="public-curriculum-row">
         <CourseThumbnail course={course} className="public-curriculum-cover" />
         <div className="public-curriculum-body">
           <div className="actions">
-            <h3>{course.title}</h3>
+            {!detail && <h3><Link to={'/courses/' + encodeURIComponent(course.slug)}>{course.title}</Link></h3>}
             {course.level && <span className="tag">{course.level}</span>}
             {course.category && <span className="tag">{course.category}</span>}
             {course.languages && <span className="tag">{course.languages}</span>}
@@ -42,7 +46,50 @@ function Curriculum() {
       </div>
     </article>
     {course.modules.length > 0 && <div className="curriculum">{course.modules.map(module => <details key={module.id}><summary><span className="week">Week {module.position}</span><strong>{module.title}</strong><span className="muted">{module.lessons.length} lessons</span><ChevronDown size={18} /></summary><ol>{module.lessons.map(lesson => <li key={lesson.id}><span>Day {lesson.day}</span>{lesson.title}</li>)}</ol></details>)}</div>}
-  </div>)}</div> : <Empty>No courses available yet. New training programs will be announced soon.</Empty>}</Data>;
+  </div>;
+}
+
+function CoursePageHead({ course }: { course?: Course }) {
+  useEffect(() => {
+    const applied = course ? document.createElement('link') : document.createElement('meta');
+    const previousTitle = document.title;
+    const previousCanonical = document.querySelector('link[rel="canonical"]');
+    const homeSchema = document.getElementById('website-structured-data');
+    previousCanonical?.remove();
+    homeSchema?.remove();
+    if (course) {
+      document.title = `${course.title} | One AI Training Center`;
+      applied.setAttribute('rel', 'canonical');
+      applied.setAttribute('href', 'https://one-ai-training-center.vercel.app/courses/' + encodeURIComponent(course.slug));
+    } else {
+      document.title = 'Course unavailable | One AI Training Center';
+      applied.setAttribute('name', 'robots');
+      applied.setAttribute('content', 'noindex');
+    }
+    document.head.append(applied);
+    return () => {
+      applied.remove();
+      if (previousCanonical) document.head.append(previousCanonical);
+      if (homeSchema) document.head.append(homeSchema);
+      document.title = previousTitle;
+    };
+  }, [course?.slug, course?.title]);
+  return null;
+}
+
+function PublicCoursePage() {
+  const { slug } = useParams();
+  const courses = useData<Course[]>('/courses');
+  return <section className="wrap public-section"><Data query={courses}>{items => {
+    const course = items.find(item => item.slug === slug);
+    return <>
+      <CoursePageHead course={course} />
+      {course ? <>
+        <Heading title={course.title}><Link className="button secondary" to="/curriculum">Browse curriculum</Link></Heading>
+        <PublicCourseOverview course={course} detail />
+      </> : <PageNotFound homeTo="/curriculum" homeLabel="Browse available courses" />}
+    </>;
+  }}</Data></section>;
 }
 
 function HeroPreview() {
@@ -69,6 +116,7 @@ export function Public() {
     <main><Routes>
       <Route index element={<Suspense fallback={<div className="skeleton" aria-label="Loading homepage" />}><LandingPage /></Suspense>} />
       <Route path="curriculum" element={<section className="wrap public-section"><Heading title="Courses & curriculum" description="Published training programs created by One AI Training Center administrators." /><Curriculum /></section>} />
+      <Route path="courses/:slug" element={<PublicCoursePage />} />
       <Route path="program" element={<section className="wrap public-section"><Heading title="Training programs" description="Instructor-authored courses with bilingual lessons, PDFs, videos, quizzes, and assignments." /><Curriculum /><div className="actions spaced"><Link to="/curriculum" className="button secondary">Browse curriculum</Link><Link to="/benefits">Course benefits</Link><Link to="/methodology">Learning methodology</Link><Link to="/register" className="button primary">Create student account</Link></div></section>} />
       <Route path="about" element={<section className="wrap public-section"><Heading title="About One AI Training Center" description="A practical AI training program for beginners and working learners." /><div className="card prose"><h2>Learn by doing</h2><p>The training center teaches learners how to use and evaluate AI in day-to-day work. The course starts with model basics and builds toward a project you can demonstrate, test, and explain.</p><div className="actions"><Link to="/program">Explore the program</Link><Link to="/methodology">See how lessons work</Link></div></div></section>} />
       <Route path="benefits" element={<section className="wrap public-section"><Heading title="Course benefits" description="Develop skills you can demonstrate with completed exercises and a final project." /><Benefits /><article className="card prose spaced"><h2>Certificate of completion</h2><p>Eligible learners can download a certificate after completing the course and passing the required assessments. Each issued certificate has a public verification ID.</p><Link to="/verify">Verify a certificate</Link></article></section>} />

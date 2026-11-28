@@ -130,7 +130,7 @@ export function CourseCard({ course }: { course: Course }) {
         </small>
         <h3>{course.title}</h3>
         <p>{course.description}</p>
-        <Link className="course-explore" to={'/curriculum#course-' + course.id}>
+        <Link className="course-explore" to={'/courses/' + encodeURIComponent(course.slug)}>
           Explore course <ArrowRight size={17} />
         </Link>
       </div>

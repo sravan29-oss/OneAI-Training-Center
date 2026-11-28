@@ -331,7 +331,7 @@ function AvailableCoursesSection() {
                     <p>{course.description}</p>
                     <small>{course.duration} days · {moduleCount} modules · {lessonCount} lessons · {course.languages || 'English, Telugu'}</small>
                     <div className="actions spaced">
-                      <Link className="button secondary" to={'/curriculum#course-' + course.id}>Explore course</Link>
+                      <Link className="button secondary" to={'/courses/' + encodeURIComponent(course.slug)}>Explore course</Link>
                       {course.enrollmentOpen ? (
                         <button
                           type="button"

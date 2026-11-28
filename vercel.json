@@ -1,14 +1,30 @@
 {
   "buildCommand": "VITE_SAME_ORIGIN_AUTH=1 npm run build:web",
   "outputDirectory": "dist-web",
+  "functions": {
+    "api/sitemap.js": { "maxDuration": 60 }
+  },
+  "headers": [
+    {
+      "source": "/:area(app|admin|faculty|student|login|register|verify|lessons)/:path*",
+      "headers": [{ "key": "X-Robots-Tag", "value": "noindex, nofollow" }]
+    }
+  ],
+  "redirects": [
+    { "source": "/page.html", "destination": "/", "permanent": true }
+  ],
   "rewrites": [
     {
       "source": "/api/auth/:path*",
       "destination": "https://oneai-training-center.onrender.com/api/auth/:path*"
     },
     {
-      "source": "/((?!api|_next|assets|.*\\.).*)",
-      "destination": "/index.html"
+      "source": "/sitemap.xml",
+      "destination": "/api/sitemap"
+    },
+    {
+      "source": "/((?!api|_next|assets|.*\\.).+)",
+      "destination": "/page.html"
     }
   ]
 }

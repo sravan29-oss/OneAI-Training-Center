@@ -498,6 +498,11 @@ test('studio end-to-end: admin draft workflow, filter tabs, PDF upload & viewer,
     }
     await page.setViewportSize({ width: 1280, height: 900 });
 
+    await pubCard.getByRole('link', { name: courseTitle, exact: true }).click();
+    await expect(page).toHaveURL(new RegExp('/courses/' + slug + '$'));
+    await expect(page.getByRole('heading', { name: courseTitle, exact: true })).toBeVisible();
+    await expect(page.locator('link[rel="canonical"]')).toHaveAttribute('href', 'https://one-ai-training-center.vercel.app/courses/' + slug);
+
     // Student signs in -> sees newly published course in Available courses -> clicks Enroll now -> sees enrolled course & thumbnail!
     await page.goto('/login/student');
     await page.getByLabel('Email address').fill(studentEmail);
@@ -651,6 +656,9 @@ test('studio end-to-end: admin draft workflow, filter tabs, PDF upload & viewer,
     await expect(adminEditCard.getByRole('button', { name: 'Restore course' })).toBeVisible();
     const afterArchiveCatalog = await (await page.request.get('/api/courses')).json() as { id: string }[];
     expect(afterArchiveCatalog.some(c => c.id === createdCourse.id)).toBe(false);
+    await page.goto('/courses/' + slug);
+    await expect(page.getByRole('heading', { name: 'Page not found' })).toBeVisible();
+    await expect(page.locator('meta[name="robots"]')).toHaveAttribute('content', 'noindex');
 
     expect(failedApiCalls).toEqual([]);
   } finally {
