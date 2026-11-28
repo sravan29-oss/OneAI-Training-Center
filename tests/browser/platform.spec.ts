@@ -629,7 +629,8 @@ test('portal browser refresh, session restoration, deep links, role boundaries, 
     expect(await api404.json()).toEqual({ error: 'Endpoint unavailable' });
 
     // === ADMIN REFRESH FLOWS ===
-    await page.goto('/login/admin');
+    await page.goto('/admin');
+    await expect(page).toHaveURL(/\/login\/admin$/);
     await page.getByLabel('Email address').fill(adminEmail);
     await page.getByLabel('Password', { exact: true }).fill(password);
     await page.getByRole('button', { name: 'Sign in' }).click();

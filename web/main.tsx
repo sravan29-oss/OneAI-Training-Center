@@ -154,6 +154,7 @@ export function App() {
       <Routes>
         <Route path="/login" element={<Navigate to="/login/student" replace />} />
         <Route path="/login/:role" element={<Access />} />
+        <Route path="/admin" element={<Navigate to="/login/admin" replace />} />
         <Route path="/admin/login" element={<Navigate to="/login/admin" replace />} />
         <Route path="/faculty/login" element={<Navigate to="/login/faculty" replace />} />
         <Route path="/student/login" element={<Navigate to="/login/student" replace />} />
