@@ -155,7 +155,7 @@ test('a student registers without auto-enrollment, sees empty state, then studie
     await expect(page.getByText(/టమాటా ఆకు చిత్రం/).first()).toBeVisible();
     await page.getByRole('button', { name: 'Exit projector mode' }).click();
     await page.getByRole('button', { name: 'Mark as completed' }).click();
-    await expect(page.getByRole('button', { name: 'Completed', exact: true })).toBeDisabled();
+    await expect(page.getByRole('region', { name: 'Lesson completion' })).toBeVisible();
     await page.getByRole('button', { name: 'Next lesson' }).click();
     await expect(page.getByRole('heading', { name: 'History and Evolution of AI' })).toBeVisible();
     await page.getByRole('link', { name: 'Learning history' }).click();
@@ -290,6 +290,7 @@ test('studio end-to-end: admin draft workflow, filter tabs, PDF upload & viewer,
   const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });
   const slug = prefix + '-course';
   let createdCourseId = '';
+  let secondTutorCourseId = '';
 
   const PDFDocument = (await import('pdfkit')).default;
   const pdfBuffer: Buffer = await new Promise((resolve, reject) => {
@@ -550,7 +551,23 @@ test('studio end-to-end: admin draft workflow, filter tabs, PDF upload & viewer,
 
     await page.getByRole('button', { name: /3\. PDF notes/ }).click();
     await expect(page.getByText('Page 1 of 1')).toBeVisible({ timeout: 15000 });
-    await page.getByRole('button', { name: 'Mark section completed & continue' }).click();
+    await expect.poll(() => db.lessonReading.count({ where: { studentId: student.id, openedAt: { not: null }, confirmedAt: null } })).toBe(1);
+    await expect(page.getByRole('button', { name: 'Next lesson' })).toBeDisabled();
+    expect(await db.lessonProgress.count({ where: { studentId: student.id } })).toBe(0);
+    for (const width of [768, 360]) {
+      await page.setViewportSize({ width, height: 900 });
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+      await expect.poll(() => page.locator('.pdf-canvas-area').evaluate(element => element.scrollWidth - element.clientWidth)).toBeLessThanOrEqual(1);
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
+    await page.getByRole('button', { name: 'Mark as Read & Finish Lesson' }).click();
+    const confirmation = page.getByRole('dialog', { name: 'Confirm your reading' });
+    await expect(confirmation).toBeVisible();
+    await confirmation.getByRole('button', { name: 'Confirm reading' }).click();
+    await expect(page.getByText('Reading confirmed. Lesson completed.')).toBeVisible();
+    await page.reload();
+    await expect(page.getByRole('region', { name: 'Lesson completion' }).locator('time')).toBeVisible();
+    expect(await db.lessonReading.count({ where: { studentId: student.id, confirmedAt: { not: null } } })).toBe(1);
 
     await expect(page.getByRole('button', { name: 'Next lesson' })).toBeEnabled({ timeout: 10000 });
 
@@ -562,6 +579,47 @@ test('studio end-to-end: admin draft workflow, filter tabs, PDF upload & viewer,
 
     await page.getByRole('button', { name: 'Next lesson' }).click();
     await expect(page.getByRole('heading', { name: 'Day Two Unlocked Lesson' })).toBeVisible();
+
+    const studioWeek = await db.courseModule.findFirstOrThrow({ where: { courseId: createdCourseId, position: 1 } });
+    const firstStudioLesson = await db.lesson.findFirstOrThrow({ where: { moduleId: studioWeek.id, day: 1 } });
+    const alternateCourse = await db.course.create({ data: {
+      title: 'Second tutor course with a deliberately long title to check wrapping and selector width on small screens',
+      slug: prefix + '-tutor-context', description: 'Separate course context', duration: 1, published: true,
+      createdById: createdCourse.createdById, enrollments: { create: { studentId: student.id } },
+    } });
+    secondTutorCourseId = alternateCourse.id;
+    await page.goto('/app/tutor');
+    const tutor = page.getByRole('complementary', { name: 'AI Tutor' });
+    const courseSelect = tutor.getByRole('combobox', { name: 'Course', exact: true });
+    const weekSelect = tutor.getByRole('combobox', { name: 'Week (optional)' });
+    const lessonSelect = tutor.getByRole('combobox', { name: 'Day & Lesson (optional)' });
+    await courseSelect.selectOption(createdCourseId, { timeout: 10000 });
+    await weekSelect.selectOption(studioWeek.id, { timeout: 10000 });
+    await lessonSelect.selectOption(firstStudioLesson.id, { timeout: 10000 });
+    for (const language of ['en', 'te']) {
+      await tutor.getByRole('button', { name: language.toUpperCase(), exact: true }).click();
+      await tutor.getByRole('textbox', { name: 'Tutor question' }).fill('Explain gradient descent');
+      const sent = page.waitForRequest(request => request.url().endsWith('/api/tutor/ask') && request.method() === 'POST');
+      const received = page.waitForResponse(response => response.url().endsWith('/api/tutor/ask') && response.request().method() === 'POST');
+      await tutor.getByRole('button', { name: 'Send' }).click();
+      expect((await sent).postDataJSON()).toMatchObject({ courseId: createdCourseId, weekId: studioWeek.id, lessonId: firstStudioLesson.id, language });
+      const response = await received;
+      expect(response.ok()).toBe(true);
+      expect(await response.json()).toMatchObject({ needsContext: false, context: { courseId: createdCourseId, weekId: studioWeek.id, lessonId: firstStudioLesson.id } });
+      await expect(tutor.getByRole('button', { name: 'New chat' })).toBeEnabled();
+    }
+    await courseSelect.selectOption(secondTutorCourseId);
+    await expect(weekSelect).toHaveValue('');
+    await expect(lessonSelect).toHaveValue('');
+    await expect(tutor.getByText('Explain gradient descent', { exact: true })).toHaveCount(0);
+    for (const width of [1280, 768, 360]) {
+      await page.setViewportSize({ width, height: 900 });
+      const heading = await tutor.getByText('One AI Tutor', { exact: true }).boundingBox();
+      const subtitle = await tutor.locator('.tutor-title-text small').boundingBox();
+      expect(subtitle!.y).toBeGreaterThanOrEqual(heading!.y + heading!.height);
+      await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    }
+    await page.setViewportSize({ width: 1280, height: 900 });
 
     await page.goto('/app/admin/login');
     await expect(page).toHaveURL(/\/login\/admin$/);
@@ -600,6 +658,7 @@ test('studio end-to-end: admin draft workflow, filter tabs, PDF upload & viewer,
     await db.auditLog.deleteMany({ where: { actorId: { in: users.map(u => u.id) } } });
     await db.contentApproval.deleteMany({ where: { actorId: { in: users.map(u => u.id) } } });
     await db.user.deleteMany({ where: { email: { startsWith: prefix } } });
+    if (secondTutorCourseId) await db.course.deleteMany({ where: { id: secondTutorCourseId } });
     if (createdCourseId) await db.course.deleteMany({ where: { id: createdCourseId } });
     await db.$disconnect();
   }

@@ -8,9 +8,10 @@ import { actor, body, courseScope, db, email, ensure, id, label, roles, route, s
 import { accessibleLesson, lessonOrder, lessonSummary, moduleOrder, requireLessonRelease, studentCourses } from './course-access.js';
 import { calculateScore, fileKind } from './rules.js';
 import { pathState, requireActivity, finishPath } from './studio-access.js';
-import { legacyContentToSections, sectionCategory, sectionsSchema } from '../shared/studio.js';
+import { isReadingFile, legacyContentToSections, sectionCategory, sectionsSchema } from '../shared/studio.js';
 import { readStoredFile, removeFile, storeFile } from './teaching-storage.js';
 import { coursePdfFilter, readingRequiredMessage, requireCourseReading, unfinishedCourseReading } from './course-reading.js';
+import { confirmLessonReading, recordReadingView, requireLegacyReading } from './lesson-reading.js';
 
 export const publicApi = Router();
 export const learning = Router();
@@ -197,6 +198,10 @@ learning.get('/lessons/:id', route(async (req, res) => {
   }
 
   const state = lesson.managed ? await pathState(user.id, lesson.id) : null;
+  const readingFiles = lesson.managed ? [] : files.filter(file => isReadingFile(file.mime));
+  const confirmedFiles = readingFiles.length ? await db.lessonReading.count({ where: {
+    ...own, lessonId: lesson.id, confirmedAt: { not: null }, resourceKey: { in: readingFiles.map(file => file.id) },
+  } }) : 0;
   const safeContent = { ...((content ?? {}) as Record<string, unknown>) };
   delete safeContent.facultyNotes;
 
@@ -228,6 +233,7 @@ learning.get('/lessons/:id', route(async (req, res) => {
     path: state,
     workspace,
     files,
+    readingConfirmed: readingFiles.length > 0 && confirmedFiles === readingFiles.length,
     assignments: !state || state.steps.some(s => sectionCategory(s.kind) === 'assignment' && !s.locked) ? assignments : [],
     quizzes: !state || state.steps.some(s => sectionCategory(s.kind) === 'quiz' && !s.locked) ? quizzes : [],
     progress,
@@ -237,13 +243,29 @@ learning.get('/lessons/:id', route(async (req, res) => {
 
 learning.put('/lessons/:id/progress', roles('STUDENT'), route(async (req, res) => {
   const user = actor(res);
-  const lesson = await accessibleLesson(user, req.params.id);
-  if (lesson.managed) {
-    const state = await pathState(user.id, lesson.id);
-    ensure(!state.waiting && state.steps.length, 423, state.waitingReason || 'Complete every mandatory section first.');
-  }
-  const data = { studentId: user.id, lessonId: lesson.id };
-  res.json(await db.lessonProgress.upsert({ where: { studentId_lessonId: data }, update: {}, create: data }));
+  const progress = await serializable(async tx => {
+    const lesson = await accessibleLesson(user, req.params.id, tx);
+    if (lesson.managed) {
+      const state = await pathState(user.id, lesson.id, tx);
+      ensure(!state.waiting && state.steps.length, 423, state.waitingReason || 'Complete every mandatory section first.');
+    } else {
+      await requireLegacyReading(tx, user.id, lesson.id);
+    }
+    const data = { studentId: user.id, lessonId: lesson.id };
+    return tx.lessonProgress.upsert({ where: { studentId_lessonId: data }, update: {}, create: data });
+  });
+  res.json(progress);
+}));
+
+learning.put('/lessons/:id/reading/view', roles('STUDENT'), route(async (req, res) => {
+  const input = z.object({ fileId: id, page: z.number().int().min(1).max(20000).optional(), seconds: z.number().int().min(0).max(86400).optional() }).parse(req.body);
+  await serializable(tx => recordReadingView(tx, actor(res), id.parse(req.params.id), input));
+  res.status(204).end();
+}));
+
+learning.post('/lessons/:id/reading/confirm', roles('STUDENT'), route(async (req, res) => {
+  const input = z.object({ sectionId: id.optional(), confirmed: z.literal(true) }).parse(req.body);
+  res.json(await serializable(tx => confirmLessonReading(tx, actor(res), id.parse(req.params.id), input.sectionId)));
 }));
 
 learning.put('/lessons/:id/bookmark', roles('STUDENT'), route(async (req, res) => {

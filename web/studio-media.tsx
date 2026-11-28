@@ -68,22 +68,54 @@ export function PdfViewer({
   file,
   linkPath,
   onClose,
+  lessonId,
 }: {
   file: { fileId: string; title: string; description?: string; download: boolean; name?: string };
   linkPath?: string;
   onClose?: () => void;
+  lessonId?: string;
 }) {
   const baseLink = linkPath ?? ('/studio/files/' + encodeURIComponent(file.fileId) + '/link');
   const linkQuery = useData<LinkInfo>(baseLink + '?download=0', true);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const canvasArea = useRef<HTMLDivElement>(null);
+  const reportedPage = useRef(0);
+  const timeViewed = useRef(0);
   const [pdfDoc, setPdfDoc] = useState<pdfjsLib.PDFDocumentProxy | null>(null);
   const [pageNum, setPageNum] = useState(1);
   const [numPages, setNumPages] = useState(0);
-  const [zoom, setZoom] = useState(1.1);
+  const [zoom, setZoom] = useState(1);
+  const [viewerWidth, setViewerWidth] = useState(0);
   const [fullscreen, setFullscreen] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
+
+  useEffect(() => {
+    const observer = new ResizeObserver(([entry]) => setViewerWidth(entry.contentRect.width));
+    if (canvasArea.current) observer.observe(canvasArea.current);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!lessonId || !pdfDoc) return;
+    let start = performance.now();
+    let visible = !document.hidden;
+    function update() {
+      const now = performance.now();
+      if (visible) timeViewed.current += now - start;
+      start = now;
+      visible = !document.hidden;
+      if (reportedPage.current) saveReadingView(lessonId!, file.fileId, reportedPage.current, Math.floor(timeViewed.current / 1000));
+    }
+    const interval = window.setInterval(update, 15000);
+    document.addEventListener('visibilitychange', update);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', update);
+      update();
+    };
+  }, [lessonId, pdfDoc, file.fileId]);
 
   useEffect(() => {
     let active = true;
@@ -128,7 +160,9 @@ export function PdfViewer({
     let renderTask: pdfjsLib.RenderTask | null = null;
     pdfDoc.getPage(pageNum).then(page => {
       if (cancelled || !canvasRef.current) return;
-      const viewport = page.getViewport({ scale: zoom });
+      const naturalWidth = page.getViewport({ scale: 1 }).width;
+      const scale = viewerWidth > 0 ? Math.min(1.25, viewerWidth / naturalWidth) : 1;
+      const viewport = page.getViewport({ scale: scale * zoom });
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const canvas = canvasRef.current;
       canvas.width = Math.floor(viewport.width * dpr);
@@ -139,13 +173,18 @@ export function PdfViewer({
       if (!ctx) return;
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       renderTask = page.render({ canvas, canvasContext: ctx, viewport });
-      return renderTask.promise;
+      return renderTask.promise.then(() => {
+        if (lessonId && !cancelled && reportedPage.current !== pageNum) {
+          reportedPage.current = pageNum;
+          saveReadingView(lessonId, file.fileId, pageNum);
+        }
+      });
     }).catch(() => {});
     return () => {
       cancelled = true;
       if (renderTask) renderTask.cancel();
     };
-  }, [pdfDoc, pageNum, zoom]);
+  }, [pdfDoc, pageNum, zoom, viewerWidth, lessonId, file.fileId]);
 
   useEffect(() => {
     const onFs = () => setFullscreen(Boolean(document.fullscreenElement));
@@ -206,7 +245,7 @@ export function PdfViewer({
       {file.description && <p className="pdf-desc">{file.description}</p>}
       <Status error={linkQuery.error?.message || error} />
 
-      <div className="pdf-canvas-area">
+      <div className="pdf-canvas-area" ref={canvasArea}>
         {(linkQuery.isPending || loading) && !error ? (
           <div className="skeleton" aria-label="Loading PDF" />
         ) : !error ? (
@@ -217,10 +256,16 @@ export function PdfViewer({
   );
 }
 
+function saveReadingView(lessonId: string, fileId: string, page?: number, seconds?: number) {
+  void send('/learning/lessons/' + encodeURIComponent(lessonId) + '/reading/view', 'PUT', { fileId, page, seconds }).catch(() => {});
+}
+
 export function PdfResourceDeck({
   files,
+  lessonId,
 }: {
   files: PathStepFile[];
+  lessonId?: string;
 }) {
   const pdfs = files.filter(f => f.mime === 'application/pdf' || f.name?.toLowerCase().endsWith('.pdf'));
   const others = files.filter(f => !pdfs.includes(f));
@@ -247,15 +292,15 @@ export function PdfResourceDeck({
               ))}
             </div>
           )}
-          {activePdf && <PdfViewer key={activePdf.fileId} file={activePdf} />}
+          {activePdf && <PdfViewer key={activePdf.fileId} file={activePdf} lessonId={lessonId} />}
         </>
       )}
-      {others.length > 0 && <ResourceFileList files={others} />}
+      {others.length > 0 && <ResourceFileList files={others} lessonId={lessonId} />}
     </div>
   );
 }
 
-export function ResourceFileList({ files }: { files: PathStepFile[] }) {
+export function ResourceFileList({ files, lessonId }: { files: PathStepFile[]; lessonId?: string }) {
   const [previewFile, setPreviewFile] = useState<PathStepFile | null>(null);
   const [error, setError] = useState('');
   if (!files.length) return null;
@@ -308,7 +353,7 @@ export function ResourceFileList({ files }: { files: PathStepFile[] }) {
             </div>
             {previewFile?.fileId === file.fileId && (
               <div className="resource-inline-preview">
-                <AuthorizedFilePreview file={file} />
+                <AuthorizedFilePreview file={file} lessonId={lessonId} />
               </div>
             )}
           </article>
@@ -321,9 +366,11 @@ export function ResourceFileList({ files }: { files: PathStepFile[] }) {
 export function AuthorizedFilePreview({
   file,
   linkPath,
+  lessonId,
 }: {
   file: PathStepFile;
   linkPath?: string;
+  lessonId?: string;
 }) {
   const badge = fileTypeBadge(file.mime ?? '', file.name);
   const resolvedLinkPath = linkPath ?? ('/studio/files/' + encodeURIComponent(file.fileId) + '/link');
@@ -336,7 +383,11 @@ export function AuthorizedFilePreview({
     }
   }, [badge, linkQuery.data?.url]);
 
-  if (badge === 'PDF') return <PdfViewer file={file} linkPath={resolvedLinkPath} />;
+  useEffect(() => {
+    if (lessonId && badge !== 'PDF' && badge !== 'VIDEO' && linkQuery.data?.url) saveReadingView(lessonId, file.fileId);
+  }, [badge, file.fileId, lessonId, linkQuery.data?.url]);
+
+  if (badge === 'PDF') return <PdfViewer file={file} linkPath={resolvedLinkPath} lessonId={lessonId} />;
   if (linkQuery.isPending) return <div className="skeleton" aria-label="Loading preview" />;
   if (linkQuery.error) return <Status error={linkQuery.error.message} />;
   if (!linkQuery.data) return null;

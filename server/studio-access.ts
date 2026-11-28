@@ -1,6 +1,6 @@
 import { Prisma } from '@prisma/client';
 import { db, ensure } from './core.js';
-import { sectionCategory, sectionsSchema } from '../shared/studio.js';
+import { isReadingFile, sectionCategory, sectionsSchema } from '../shared/studio.js';
 
 export async function pathState(studentId: string, lessonId: string, tx: Prisma.TransactionClient = db) {
   const lesson = await tx.lesson.findUniqueOrThrow({ where: { id: lessonId }, select: { managed: true, live: true } });
@@ -133,5 +133,24 @@ export async function finishPath(studentId: string, lessonId: string, tx: Prisma
     const key = { studentId, lessonId };
     await tx.lessonProgress.upsert({ where: { studentId_lessonId: key }, update: {}, create: key });
   }
+  if (!state.managed) await finishLegacyReading(studentId, lessonId, tx);
   return state;
+}
+
+export async function finishLegacyReading(studentId: string, lessonId: string, tx: Prisma.TransactionClient) {
+  const key = { studentId, lessonId };
+  const confirmed = await tx.lessonReading.findMany({ where: { ...key, confirmedAt: { not: null } }, select: { resourceKey: true } });
+  if (!confirmed.length) return 'the lesson reading';
+  const lesson = await tx.lesson.findUniqueOrThrow({ where: { id: lessonId }, select: {
+    files: { where: { published: true }, select: { id: true, mime: true } },
+    quizzes: { where: { required: true, attempts: { none: { studentId, passed: true } } }, select: { id: true }, take: 1 },
+    assignments: { where: { submissions: { none: { studentId } } }, select: { id: true }, take: 1 },
+    module: { select: { course: { select: { requireRequiredQuizzes: true, requireAllAssignments: true } } } },
+  } });
+  const files = lesson.files.filter(file => isReadingFile(file.mime));
+  if (!files.length || files.some(file => !confirmed.some(record => record.resourceKey === file.id))) return 'the lesson reading';
+  const { requireRequiredQuizzes, requireAllAssignments } = lesson.module.course;
+  if (requireRequiredQuizzes && lesson.quizzes.length) return 'the required quiz';
+  if (requireAllAssignments && lesson.assignments.length) return 'the required assignment';
+  await tx.lessonProgress.upsert({ where: { studentId_lessonId: key }, update: {}, create: key });
 }

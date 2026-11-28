@@ -16,6 +16,7 @@ import { Data, Empty, Status } from './ui';
 export type LessonContext = {
   courseId: string;
   courseTitle: string;
+  weekId: string;
   weekNumber: number;
   dayNumber: number;
   lessonId: string;
@@ -48,7 +49,7 @@ export function AiTutorPanel({
   const cache = useQueryClient();
   const statusQuery = useData<{ configured: boolean; provider: string; model: string | null }>('/tutor/status', true);
   const [selectedCourseId, setSelectedCourseId] = useState(currentLesson?.courseId ?? courses[0]?.id ?? '');
-  const [selectedWeek, setSelectedWeek] = useState<number>(currentLesson?.weekNumber ?? 1);
+  const [selectedWeekId, setSelectedWeekId] = useState(currentLesson?.weekId ?? '');
   const [selectedLessonId, setSelectedLessonId] = useState(currentLesson?.lessonId ?? '');
   const [threadId, setThreadId] = useState<string>('');
   const [question, setQuestion] = useState('');
@@ -60,7 +61,7 @@ export function AiTutorPanel({
   useEffect(() => {
     if (currentLesson) {
       setSelectedCourseId(currentLesson.courseId);
-      setSelectedWeek(currentLesson.weekNumber);
+      setSelectedWeekId(currentLesson.weekId);
       setSelectedLessonId(currentLesson.lessonId);
       setThreadId('');
     }
@@ -68,17 +69,16 @@ export function AiTutorPanel({
 
   const activeCourse = courses.find(c => c.id === selectedCourseId) ?? courses[0];
   const activeModules = activeCourse?.modules ?? [];
-  const activeModule = activeModules.find(m => m.position === selectedWeek) ?? activeModules[0];
+  const activeModule = activeModules.find(m => m.id === selectedWeekId && !m.access?.locked);
   const unlockedLessons = (activeModule?.lessons ?? []).filter(l => !l.access?.locked);
   const resolvedLesson = currentLesson ?? (() => {
-    const lesson = unlockedLessons.find(l => l.id === selectedLessonId)
-      ?? activeCourse?.modules.flatMap(m => m.lessons).find(l => l.id === selectedLessonId);
-    if (!lesson || !activeCourse) return undefined;
-    const mod = activeCourse.modules.find(m => m.lessons.some(item => item.id === lesson.id));
+    const lesson = unlockedLessons.find(l => l.id === selectedLessonId);
+    if (!lesson || !activeCourse || !activeModule) return undefined;
     return {
       courseId: activeCourse.id,
       courseTitle: activeCourse.title,
-      weekNumber: mod?.position ?? 1,
+      weekId: activeModule.id,
+      weekNumber: activeModule.position,
       dayNumber: lesson.day,
       lessonId: lesson.id,
       lessonTitle: lesson.title,
@@ -88,7 +88,7 @@ export function AiTutorPanel({
 
   const threadsPath = resolvedLesson
     ? '/tutor/lessons/' + encodeURIComponent(resolvedLesson.lessonId) + '/threads'
-    : '/tutor/threads?courseId=' + encodeURIComponent(activeCourse?.id ?? '');
+    : '/tutor/threads?' + new URLSearchParams({ courseId: activeCourse?.id ?? '', ...(activeModule && { weekId: activeModule.id }) });
   const threadsQuery = useData<TutorThreadItem[]>(threadsPath, Boolean(resolvedLesson || activeCourse));
   const threads = threadsQuery.data ?? [];
   const activeThread = threadId === '__new__' ? null : threads.find(t => t.id === threadId) ?? threads[0] ?? null;
@@ -103,17 +103,16 @@ export function AiTutorPanel({
     if (!promptText) setQuestion('');
 
     try {
-      const endpoint = resolvedLesson
-        ? '/tutor/lessons/' + encodeURIComponent(resolvedLesson.lessonId) + '/ask'
-        : '/tutor/ask';
-      const resp = await send<AskResponse>(endpoint, 'POST', {
+      const resp = await send<AskResponse>('/tutor/ask', 'POST', {
         question: text,
         language,
         section: resolvedLesson?.currentSection,
         threadId: activeThread?.id,
         courseId: resolvedLesson?.courseId ?? activeCourse?.id,
+        weekId: resolvedLesson?.weekId ?? activeModule?.id,
         lessonId: resolvedLesson?.lessonId,
       });
+      if (resp.needsContext) throw new Error('The AI Tutor could not use the selected course. Refresh the page and try again.');
       if (resp.threadId) {
         setThreadId(resp.threadId);
         setPendingReply(null);
@@ -146,12 +145,12 @@ export function AiTutorPanel({
       <div className="tutor-header">
         <div className="tutor-title">
           <span className="tutor-badge"><Bot size={18} /></span>
-          <div>
+          <div className="tutor-title-text">
             <strong>One AI Tutor</strong>
             <small>{resolvedLesson ? `Day ${resolvedLesson.dayNumber} · ${resolvedLesson.lessonTitle}` : activeCourse?.title ?? 'Select an enrolled course'}</small>
           </div>
         </div>
-        <div className="actions">
+        <div className="actions tutor-controls">
           {onLanguageChange && (
             <div className="segmented" aria-label="Tutor language">
               <button type="button" aria-pressed={language === 'en'} onClick={() => onLanguageChange('en')}>EN</button>
@@ -187,7 +186,7 @@ export function AiTutorPanel({
         </div>
       ) : (
         <div className="tutor-selector">
-          <div className="editor-columns">
+          <div className="tutor-fields">
             <label>
               Course
               <select
@@ -195,31 +194,35 @@ export function AiTutorPanel({
                 disabled={busy}
                 onChange={e => {
                   setSelectedCourseId(e.target.value);
-                  setSelectedWeek(1);
+                  setSelectedWeekId('');
+                  setQuestion('');
                   setSelectedLessonId('');
                   setThreadId('');
                   setPendingReply(null);
                   setError('');
                 }}
               >
+                {!courses.length && <option value="">No enrolled courses</option>}
                 {courses.map(c => <option key={c.id} value={c.id}>{c.title}</option>)}
               </select>
             </label>
             <label>
               Week (optional)
               <select
-                value={activeModule?.position ?? 1}
-                disabled={busy}
+                value={activeModule?.id ?? ''}
+                disabled={busy || !activeModules.length}
                 onChange={e => {
-                  setSelectedWeek(Number(e.target.value));
+                  setSelectedWeekId(e.target.value);
                   setSelectedLessonId('');
+                  setQuestion('');
                   setThreadId('');
                   setPendingReply(null);
                   setError('');
                 }}
               >
+                <option value="">All weeks</option>
                 {activeModules.map(m => (
-                  <option key={m.id} value={m.position} disabled={m.access?.locked}>
+                  <option key={m.id} value={m.id} disabled={m.access?.locked}>
                     Week {m.position} · {m.title} {m.access?.locked ? '(Locked)' : ''}
                   </option>
                 ))}
@@ -228,8 +231,8 @@ export function AiTutorPanel({
             <label>
               Day & Lesson (optional)
               <select
-                value={selectedLessonId}
-                disabled={busy}
+                value={resolvedLesson?.lessonId ?? ''}
+                disabled={busy || !unlockedLessons.length}
                 onChange={e => {
                   setSelectedLessonId(e.target.value);
                   setThreadId('');
@@ -237,7 +240,7 @@ export function AiTutorPanel({
                   setError('');
                 }}
               >
-                <option value="">Whole course</option>
+                <option value="">{activeModule ? 'Whole week' : 'Whole course'}</option>
                 {unlockedLessons.map(l => (
                   <option key={l.id} value={l.id}>Day {l.day} · {l.title}</option>
                 ))}
@@ -355,6 +358,7 @@ export function AiTutorPanel({
         }}
       >
         <input
+          aria-label="Tutor question"
           value={question}
           onChange={e => setQuestion(e.target.value)}
           placeholder={resolvedLesson

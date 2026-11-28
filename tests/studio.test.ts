@@ -305,7 +305,26 @@ test('full studio workflow: course builder, uploads, PDF viewer links, video con
   assert.equal((pdfDownload.data as Buffer).subarray(0, 5).toString(), '%PDF-');
 
   // Complete PDF & Practice -> unlocks Quiz
-  await req('/studio/lessons/' + day1.id + '/workspace', 200, { method: 'PUT', token: studentAToken, data: { section: secIds.pdf, complete: true } });
+  const readingView = '/learning/lessons/' + day1.id + '/reading/view';
+  const readingConfirm = '/learning/lessons/' + day1.id + '/reading/confirm';
+  const confirmBody = { sectionId: secIds.pdf, confirmed: true };
+  await req(readingView, 204, { method: 'PUT', token: studentAToken, data: { fileId: uploadedPdf.id, page: 1, seconds: 12 } });
+  assert.equal(await db.lessonProgress.count({ where: { lessonId: day1.id, studentId: studentA.id } }), 0);
+  assert.equal(await db.lessonReading.count({ where: { lessonId: day1.id, studentId: studentA.id, confirmedAt: { not: null } } }), 0);
+  await req(readingConfirm, 404, { method: 'POST', token: studentBToken, data: confirmBody });
+  await req(readingConfirm, 400, { method: 'POST', token: studentAToken, data: { ...confirmBody, confirmed: false } });
+  await req('/studio/lessons/' + day1.id + '/workspace', 409, { method: 'PUT', token: studentAToken, data: { section: secIds.pdf, complete: true } });
+  const confirmedReading = await req(readingConfirm, 200, { method: 'POST', token: studentAToken, data: confirmBody });
+  assert.equal(confirmedReading.data.completedAt, null);
+  await req(readingConfirm, 200, { method: 'POST', token: studentAToken, data: confirmBody });
+  const readings = await db.lessonReading.findMany({ where: { lessonId: day1.id, studentId: studentA.id } });
+  assert.equal(readings.length, 1);
+  assert.equal(readings[0].resourceKey, uploadedPdf.id);
+  assert.ok(readings[0].openedAt && readings[0].confirmedAt);
+  assert.equal(readings[0].verificationMethod, 'SELF_CONFIRMATION');
+  assert.deepEqual(readings[0].pagesViewed, [1]);
+  assert.equal(readings[0].viewingSeconds, 12);
+  await req('/learning/lessons/' + day2.id, 423, { token: studentAToken });
   await req('/studio/lessons/' + day1.id + '/workspace', 200, { method: 'PUT', token: studentAToken, data: { section: secIds.practice, complete: true } });
 
   // Pass Quiz -> unlocks Assignment
@@ -324,6 +343,11 @@ test('full studio workflow: course builder, uploads, PDF viewer links, video con
   // Faculty grades with 85 -> Day 1 completes & Day 2 unlocks!
   await req('/staff/submissions/' + sub.id, 200, { method: 'PATCH', token: facultyToken, data: { marks: 85, feedback: 'Great calculation!' } });
   await req('/learning/lessons/' + day2.id, 200, { token: studentAToken });
+  const reports = (await req('/staff/students', 200, { token: facultyToken })).data;
+  const readingReport = reports.find((item: { courseId: string; studentId: string }) => item.courseId === course.id && item.studentId === studentA.id);
+  assert.ok(readingReport.progressPercent > 0);
+  assert.ok(readingReport.weekProgress[0].lessons[0].completedAt);
+  assert.equal(readingReport.weekProgress[0].lessons[0].readings[0].resourceKey, uploadedPdf.id);
 
   // 6. Course-level resource management (PDF upload, YouTube link, authorized link, replace, delete)
   const courseResList = (await req('/studio/courses/' + course.id + '/resources', 200, { token: adminToken })).data;
@@ -419,12 +443,23 @@ test('full studio workflow: course builder, uploads, PDF viewer links, video con
     const threadPath = '/tutor/threads?courseId=' + course.id;
     assert.ok((await req(threadPath, 200, { token: studentAToken })).data.some((item: { id: string }) => item.id === courseTutor.threadId));
     await req('/tutor/ask', 404, { method: 'POST', token: studentBToken, data: syllabusQuestion });
+    const weekTutor = (await req('/tutor/ask', 200, { method: 'POST', token: studentAToken, data: { ...syllabusQuestion, weekId: mod1.id } })).data;
+    assert.equal(weekTutor.context.weekId, mod1.id);
+    assert.equal(weekTutor.context.lessonId, undefined);
+    assert.ok((await req(threadPath + '&weekId=' + mod1.id, 200, { token: studentAToken })).data.some((item: { id: string }) => item.id === weekTutor.threadId));
+    await req('/tutor/ask', 404, { method: 'POST', token: studentAToken, data: { ...syllabusQuestion, courseId: nextCourseId, weekId: mod1.id } });
+    await req('/tutor/ask', 404, { method: 'POST', token: studentAToken, data: { ...syllabusQuestion, courseId: nextCourseId, threadId: courseTutor.threadId } });
+    await req('/tutor/ask', 404, { method: 'POST', token: studentAToken, data: { ...syllabusQuestion, weekId: mod2.id, lessonId: day1.id } });
 
-    const enTutor = (await req('/tutor/lessons/' + day1.id + '/ask', 200, { method: 'POST', token: studentAToken, data: { question: 'What does perceptron do with weights and activation threshold?', language: 'en', section: secIds.theory } })).data;
+    const contextIds = { courseId: course.id, weekId: mod1.id, lessonId: day1.id };
+    const enTutor = (await req('/tutor/ask', 200, { method: 'POST', token: studentAToken, data: { ...contextIds, question: 'What does perceptron do with weights and activation threshold?', language: 'en', section: secIds.theory } })).data;
     assert.equal(enTutor.configured, true);
+    assert.equal(enTutor.context.courseId, course.id);
+    assert.equal(enTutor.context.weekId, mod1.id);
+    assert.equal(enTutor.context.lessonId, day1.id);
     assert.match(enTutor.answer, /Perceptron Theory/i);
 
-    const teTutor = (await req('/tutor/lessons/' + day1.id + '/ask', 200, { method: 'POST', token: studentAToken, data: { question: 'పెర్సెప్ట్రాన్ అంటే ఏమిటి?', language: 'te', threadId: enTutor.threadId } })).data;
+    const teTutor = (await req('/tutor/ask', 200, { method: 'POST', token: studentAToken, data: { ...contextIds, question: 'పెర్సెప్ట్రాన్ అంటే ఏమిటి?', language: 'te', threadId: enTutor.threadId } })).data;
     assert.match(teTutor.answer, /పెర్సెప్ట్రాన్/);
     assert.equal(seenBodies.some(b => b.includes('facultyNotes')), false);
     assert.equal(seenBodies.some(b => b.includes('STAFF_ONLY_SENTINEL') || b.includes('QUIZ_KEY_SENTINEL')), false);
@@ -434,6 +469,31 @@ test('full studio workflow: course builder, uploads, PDF viewer links, video con
     delete process.env.TUTOR_BASE_URL;
     mockAi.close();
   }
+
+  const legacyWeek = await db.courseModule.create({ data: { courseId: nextCourseId, title: 'Reading and assessment', position: 1 } });
+  const legacyLesson = await db.lesson.create({ data: { moduleId: legacyWeek.id, title: 'Legacy reading lesson', day: 1, visible: true, content: {} } });
+  const legacyPdfForm = new FormData();
+  legacyPdfForm.set('file', new Blob([Uint8Array.from(pdfBytes)], { type: 'application/pdf' }), 'legacy-reading.pdf');
+  await req('/studio/lessons/' + legacyLesson.id + '/files', 201, { method: 'POST', token: adminToken, data: legacyPdfForm });
+  const legacyQuiz = (await req('/staff/lessons/' + legacyLesson.id + '/quizzes', 201, {
+    method: 'POST', token: adminToken, data: {
+      title: 'Required reading quiz', durationSeconds: 300, passPercent: 70, maxAttempts: 2, required: true,
+      questions: [
+        { text: 'What combines inputs?', explanation: 'The model combines inputs.', difficulty: 'FOUNDATION', options: ['Model', 'Database'], correct: 0 },
+        { text: 'What weights the inputs?', explanation: 'Model weights.', difficulty: 'FOUNDATION', options: ['Model weights', 'A timer'], correct: 0 },
+      ],
+    },
+  })).data;
+  const legacyProgress = { lessonId: legacyLesson.id, studentId: studentA.id };
+  await req('/learning/lessons/' + legacyLesson.id + '/progress', 423, { method: 'PUT', token: studentAToken });
+  const legacyConfirmation = (await req('/learning/lessons/' + legacyLesson.id + '/reading/confirm', 200, { method: 'POST', token: studentAToken, data: { confirmed: true } })).data;
+  assert.equal(legacyConfirmation.remaining, 'the required quiz');
+  assert.equal(legacyConfirmation.completedAt, null);
+  const legacyAttempt = (await req('/learning/quizzes/' + legacyQuiz.id + '/start', 200, { method: 'POST', token: studentAToken })).data;
+  const legacyQuestions = await db.question.findMany({ where: { quizId: legacyQuiz.id }, include: { options: true } });
+  const legacyAnswers = Object.fromEntries(legacyQuestions.map(question => [question.id, question.options.find(option => option.correct)!.id]));
+  await req('/learning/quiz-attempts/' + legacyAttempt.attempt.id + '/submit', 200, { method: 'POST', token: studentAToken, data: { answers: legacyAnswers } });
+  assert.ok(await db.lessonProgress.findUnique({ where: { studentId_lessonId: legacyProgress } }));
 
   // 8. Faculty Doubts & Replies
   const doubt = (await req('/tutor/lessons/' + day1.id + '/doubts', 201, { method: 'POST', token: studentAToken, data: { title: 'Bias question', question: 'Why do we add a bias term?' } })).data;

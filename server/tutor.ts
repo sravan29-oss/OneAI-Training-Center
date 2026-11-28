@@ -153,10 +153,18 @@ function cachedPdfText(key: string): Promise<string> {
   return result;
 }
 
-async function gatherCourseEvidence(userId: string, courseId: string, language: 'en' | 'te', question: string) {
+async function courseContext(userId: string, courseId: string, weekId?: string) {
   const [course] = await studentCourses(userId, courseId);
   ensure(course, 404, 'Course unavailable');
-  const openLessons = course.modules.flatMap(module => module.lessons.filter(lesson => !lesson.access.locked));
+  const week = weekId ? course.modules.find(module => module.id === weekId) : undefined;
+  ensure(!weekId || week, 404, 'Week unavailable for this course');
+  ensure(!week?.access.locked, 423, week?.access.condition ?? 'This week is locked');
+  return { course, week };
+}
+
+async function gatherCourseEvidence(userId: string, courseId: string, weekId: string | undefined, language: 'en' | 'te', question: string) {
+  const { course, week } = await courseContext(userId, courseId, weekId);
+  const openLessons = (week ? [week] : course.modules).flatMap(module => module.lessons.filter(lesson => !lesson.access.locked));
   const words = tokens(question);
   const relevance = (text: string) => [...tokens(text)].filter(word => words.has(word)).length;
   const resources = await db.courseResource.findMany({
@@ -189,12 +197,12 @@ async function gatherCourseEvidence(userId: string, courseId: string, language: 
   const overview = {
     source: 'Course overview: ' + course.title,
     kind: 'course_resource' as const,
-    text: [course.title, course.description, course.objectives, 'Duration: ' + course.duration + ' days',
+    text: [course.title, course.description, course.objectives, week ? `Selected week ${week.position}: ${week.title}` : 'Duration: ' + course.duration + ' days',
       'Available lessons: ' + openLessons.map(lesson => 'Day ' + lesson.day + ' ' + lesson.title).join('; ')].join('\n').slice(0, 1600),
   };
   // Keep reference excerpts available for broad and cross-language questions.
   const evidence = ranked.length ? ranked : passages.slice(0, 4).map(p => ({ ...p, text: p.text.slice(0, 850) }));
-  return { course, evidence: [overview, ...evidence] };
+  return { course, week, evidence: [overview, ...evidence] };
 }
 
 const limiter = rateLimit({
@@ -217,11 +225,14 @@ async function enforceDailyQuota(studentId: string) {
 tutor.get('/threads', student, route(async (req, res) => {
   const lessonId = id.optional().parse(req.query.lessonId);
   const courseId = id.optional().parse(req.query.courseId);
+  const weekId = id.optional().parse(req.query.weekId);
   const user = actor(res);
-  if (courseId) ensure(await db.course.findFirst({ where: { id: courseId, ...courseScope(user) }, select: { id: true } }), 404, 'Course unavailable');
+  ensure(!weekId || courseId, 400, 'Select a course for this week');
+  if (courseId) await courseContext(user.id, courseId, weekId);
   if (lessonId) await accessibleLesson(user, lessonId);
   const threads = await db.tutorThread.findMany({
-    where: { studentId: user.id, course: courseScope(user), courseId, ...(courseId ? { lessonId: lessonId ?? null } : { lessonId }) },
+    where: { studentId: user.id, course: courseScope(user), courseId, ...(courseId ? { lessonId: lessonId ?? null } : { lessonId }),
+      ...(courseId && !lessonId && { sectionKey: weekId ?? '' }) },
     include: {
       lesson: { select: { id: true, day: true, title: true, module: { select: { position: true, courseId: true } } } },
       messages: { orderBy: { createdAt: 'asc' } },
@@ -248,8 +259,9 @@ tutor.get('/lessons/:id/threads', student, route(async (req, res) => {
   }));
 }));
 
-async function handleAsk(userId: string, lessonId: string | undefined, input: { courseId?: string; question: string; language: 'en' | 'te'; section?: string; threadId?: string }) {
+async function handleAsk(userId: string, lessonId: string | undefined, input: { courseId?: string; weekId?: string; question: string; language: 'en' | 'te'; section?: string; threadId?: string }) {
   await enforceDailyQuota(userId);
+  ensure(!input.weekId || input.courseId || lessonId, 400, 'Select a course for this week');
 
   if (!lessonId && !input.courseId) {
     const enrolled = await studentCourses(userId);
@@ -276,28 +288,31 @@ async function handleAsk(userId: string, lessonId: string | undefined, input: { 
   }
 
   let context: {
-    courseId: string; courseName: string; weekNumber?: number; dayNumber?: number;
+    courseId: string; courseName: string; weekId?: string; weekNumber?: number; dayNumber?: number;
     lessonId?: string; lessonTitle?: string; section: string; language: 'en' | 'te';
   };
   let evidence: TutorEvidence[];
   if (lessonId) {
     const accessible = await accessibleLesson({ id: userId, roleName: 'STUDENT', name: '', email: '' }, lessonId);
     ensure(!input.courseId || input.courseId === accessible.module.courseId, 404, 'Lesson unavailable');
+    ensure(!input.weekId || input.weekId === accessible.moduleId, 404, 'Lesson unavailable for this week');
     const { lesson, passages, currentTitle } = await gatherLessonEvidence(userId, accessible.id, input.language, input.section);
     evidence = rank(passages, input.question, currentTitle);
     context = {
       courseId: lesson.module.courseId, courseName: lesson.module.course.title,
-      weekNumber: lesson.module.position, dayNumber: lesson.day, lessonId: lesson.id,
+      weekId: lesson.moduleId, weekNumber: lesson.module.position, dayNumber: lesson.day, lessonId: lesson.id,
       lessonTitle: lesson.title, section: currentTitle ?? 'Lesson Overview', language: input.language,
     };
   } else {
-    const { course, evidence: courseEvidence } = await gatherCourseEvidence(userId, input.courseId!, input.language, input.question);
+    const { course, week, evidence: courseEvidence } = await gatherCourseEvidence(userId, input.courseId!, input.weekId, input.language, input.question);
     evidence = courseEvidence;
-    context = { courseId: course.id, courseName: course.title, section: 'Course Overview', language: input.language };
+    context = { courseId: course.id, courseName: course.title, weekId: week?.id, weekNumber: week?.position,
+      section: week ? `Week ${week.position} · ${week.title}` : 'Course Overview', language: input.language };
   }
   const thread = input.threadId
     ? await db.tutorThread.findFirst({
-        where: { id: input.threadId, studentId: userId, courseId: context.courseId, lessonId: context.lessonId ?? null },
+        where: { id: input.threadId, studentId: userId, courseId: context.courseId, lessonId: context.lessonId ?? null,
+          ...(!lessonId && { sectionKey: context.weekId ?? '' }) },
         include: { messages: { orderBy: { createdAt: 'desc' }, take: 8 } },
       })
     : null;
@@ -320,7 +335,7 @@ async function handleAsk(userId: string, lessonId: string | undefined, input: { 
           courseId: context.courseId,
           lessonId: context.lessonId,
           language: input.language,
-          sectionKey: input.section ?? '',
+          sectionKey: lessonId ? input.section ?? '' : context.weekId ?? '',
           title: input.question.slice(0, 72),
         },
       }));
@@ -356,6 +371,7 @@ async function handleAsk(userId: string, lessonId: string | undefined, input: { 
 tutor.post('/ask', student, limiter, route(async (req, res) => {
   const input = z.object({
     courseId: id.optional(),
+    weekId: id.optional(),
     lessonId: id.optional(),
     question: z.string().trim().min(2).max(1800),
     language: z.enum(['en', 'te']).default('en'),
@@ -368,6 +384,8 @@ tutor.post('/ask', student, limiter, route(async (req, res) => {
 tutor.post('/lessons/:id/ask', student, limiter, route(async (req, res) => {
   const lessonId = id.parse(req.params.id);
   const input = z.object({
+    courseId: id.optional(),
+    weekId: id.optional(),
     question: z.string().trim().min(2).max(1800),
     language: z.enum(['en', 'te']).default('en'),
     section: z.string().max(180).optional(),

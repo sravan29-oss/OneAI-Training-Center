@@ -15,7 +15,7 @@
     "build:api": "tsc -p tsconfig.server.json",
     "build:web": "tsc -p tsconfig.web.json && vite build",
     "start": "node dist/server/index.js",
-    "test": "tsx --test tests/*.test.ts",
+    "test": "tsx --test --test-concurrency=1 tests/*.test.ts",
     "test:browser": "playwright test",
     "db:migrate": "prisma migrate deploy",
     "db:seed": "tsx prisma/seed.ts"

@@ -57,6 +57,16 @@ export function sectionCategory(kind: string) {
   return kind.toLowerCase().replace(/\s+/g, '-');
 }
 
+export function isReadingFile(mime: string) {
+  return !mime.startsWith('video/') && !mime.startsWith('audio/');
+}
+
+export function isReadingSection(kind: string, hasReadingFiles: boolean) {
+  const category = sectionCategory(kind);
+  return category === 'pdf' || category === 'resources'
+    || (hasReadingFiles && !['video', 'quiz', 'assignment'].includes(category));
+}
+
 const teluguTitles: Record<string, string> = {
   Introduction: 'పరిచయం',
   'Learning objectives': 'అభ్యాస లక్ష్యాలు',

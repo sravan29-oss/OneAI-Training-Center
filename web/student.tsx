@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { Award, Bookmark, BookOpen, Bot, Check, ClipboardCheck, Download, HelpCircle, Lock, Maximize, Minimize, NotebookPen, Play, Sparkles, X } from 'lucide-react';
 import { Link, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { sectionCategory, sectionDisplayTitle } from '../shared/studio';
+import { isReadingFile, isReadingSection, sectionCategory, sectionDisplayTitle } from '../shared/studio';
 import {
   download,
   formatDate,
@@ -29,7 +29,7 @@ import {
 import { AccessDenied, Data, Empty, Feedback, Heading, Meter, PageNotFound, Status, formValues } from './ui';
 import { LessonPractice, LessonTheory, lessonHeading, lessonNotes, translated, type LessonLanguage } from './lesson-content';
 import { RichRenderer } from './rich-renderer';
-import { PdfResourceDeck, ResourceFileList, VideoLecturePlayer } from './studio-media';
+import { PdfResourceDeck, VideoLecturePlayer } from './studio-media';
 import { CourseResourceList } from './course-resources';
 import { CourseThumbnail } from './course-thumbnail';
 import { AiTutorPanel, AskFacultyLessonSection, FacultyDoubtsPage, type LessonContext } from './tutor-panel';
@@ -558,6 +558,7 @@ function LessonView({ lesson, courses, student }: { lesson: Lesson; courses: Cou
     ? {
         courseId: course.id,
         courseTitle: course.title,
+        weekId: mod.id,
         weekNumber: mod.position,
         dayNumber: lesson.day,
         lessonId: lesson.id,
@@ -610,6 +611,61 @@ function LessonView({ lesson, courses, student }: { lesson: Lesson; courses: Cou
       setFacultyOpen={setFacultyOpen}
     />
   );
+}
+
+function ReadingConfirmation({ lesson, section, complete }: { lesson: Lesson; section?: PathStep; complete: boolean }) {
+  const cache = useQueryClient();
+  const dialog = useRef<HTMLDialogElement>(null);
+  const title = useId();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+
+  async function confirmReading() {
+    setBusy(true);
+    setError('');
+    try {
+      const result = await send<{ completedAt: string | null; remaining?: string }>(
+        '/learning/lessons/' + lesson.id + '/reading/confirm', 'POST', { sectionId: section?.id, confirmed: true },
+      );
+      dialog.current?.close();
+      setMessage(result.completedAt ? 'Reading confirmed. Lesson completed.' : `Reading confirmed. Continue with ${result.remaining}.`);
+      await cache.invalidateQueries();
+    } catch (failure) {
+      setError((failure as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <div className="stack spaced">
+    {!complete && <div className="actions"><button type="button" className="button primary" disabled={busy} onClick={() => { setError(''); dialog.current?.showModal(); }}>
+      <Check size={16} /> Mark as Read &amp; Finish Lesson
+    </button></div>}
+    <Status message={message} />
+    <dialog className="card reading-dialog" ref={dialog} aria-labelledby={title} onCancel={event => { if (busy) event.preventDefault(); }}>
+      <h2 id={title}>Confirm your reading</h2>
+      <p>Confirm that you finished reading the material. The next lesson opens when all required activities are complete.</p>
+      <Status error={error} />
+      <div className="actions">
+        <button type="button" className="button secondary" disabled={busy} autoFocus onClick={() => dialog.current?.close()}>Keep reading</button>
+        <button type="button" className="button primary" disabled={busy} onClick={() => void confirmReading()}>{busy ? 'Saving…' : 'Confirm reading'}</button>
+      </div>
+    </dialog>
+  </div>;
+}
+
+function LessonCompletion({ lesson, course }: { lesson: Lesson; course?: Course }) {
+  if (!lesson.progress) return null;
+  const lessons = course?.modules.flatMap(module => module.lessons) ?? [];
+  const total = lessons.length;
+  const completed = lessons.filter(item => item.id === lesson.id || item.progress?.length).length;
+  const percent = total ? Math.round(100 * completed / total) : 0;
+  return <section className="card lesson-completion spaced" aria-label="Lesson completion">
+    <strong><Check size={16} /> Lesson completed</strong>
+    <p><time dateTime={lesson.progress.completedAt}>{new Date(lesson.progress.completedAt).toLocaleString()}</time></p>
+    {total > 0 && <><p>Course progress · {percent}% · {completed} of {total} lessons</p><Meter value={percent} /></>}
+  </section>;
 }
 
 function ManagedLessonView({
@@ -669,12 +725,12 @@ function ManagedLessonView({
     ?? steps.find(s => !s.locked)
     ?? steps[0];
 
-  const all = flatten(courses);
+  const course = courses.find(c => c.modules.some(m => m.lessons.some(l => l.id === lesson.id)));
+  const all = course ? flatten([course]) : [];
   const index = all.findIndex(item => item.id === lesson.id);
   const previous = all[index - 1];
   const next = all[index + 1];
 
-  const course = courses.find(c => c.modules.some(m => m.lessons.some(l => l.id === lesson.id)));
   const courseResourcesQuery = useData<CourseResourceItem[]>(
     '/studio/courses/' + encodeURIComponent(course?.id ?? '') + '/resources',
     Boolean(course?.id),
@@ -712,6 +768,7 @@ function ManagedLessonView({
     ? (language === 'te' ? (activeStep.te || activeStep.en) : (activeStep.en || activeStep.te))
     : '';
   const activeCat = activeStep ? sectionCategory(activeStep.kind) : '';
+  const readingStep = activeStep && isReadingSection(activeStep.kind, activeStep.files.some(file => isReadingFile(file.mime ?? '')));
 
   const present = () => {
     setProjector(true);
@@ -855,7 +912,7 @@ function ManagedLessonView({
 
                   {activeStep.files.length > 0 && (
                     <div className="spaced">
-                      <PdfResourceDeck files={activeStep.files} />
+                      <PdfResourceDeck files={activeStep.files} lessonId={readingStep ? lesson.id : undefined} />
                     </div>
                   )}
 
@@ -879,7 +936,9 @@ function ManagedLessonView({
                     </div>
                   )}
 
-                  {!['video', 'quiz', 'assignment'].includes(activeCat) && !activeStep.complete && (
+                  {readingStep && <ReadingConfirmation key={activeStep.id} lesson={lesson} section={activeStep} complete={activeStep.complete} />}
+
+                  {!readingStep && !['video', 'quiz', 'assignment'].includes(activeCat) && !activeStep.complete && (
                     <div className="actions spaced">
                       <button type="button" className="button primary" onClick={() => void completeStep(activeStep)}>
                         <Check size={16} /> Mark section completed & continue
@@ -929,6 +988,7 @@ function ManagedLessonView({
       {!projector && (
         <>
           <Feedback action={action} />
+          <LessonCompletion lesson={lesson} course={course} />
           <div className="lesson-navigation">
             <button disabled={!previous || previous.access?.locked} className="button secondary" onClick={() => navigate('/app/lessons/' + previous.id)}>Previous lesson</button>
             <button
@@ -992,7 +1052,8 @@ function LegacyLessonView({
   const [noteMsg, setNoteMsg] = useState('');
   const navigate = useNavigate();
   const action = useAction();
-  const all = flatten(courses);
+  const course = courses.find(item => item.id === lessonCtx?.courseId);
+  const all = course ? flatten([course]) : [];
   const index = all.findIndex(item => item.id === lesson.id);
   const previous = all[index - 1];
   const next = all[index + 1];
@@ -1008,6 +1069,7 @@ function LegacyLessonView({
     bytes: f.bytes,
     name: f.name,
   }));
+  const hasReading = student && attachedFiles.some(file => isReadingFile(file.mime));
 
   const prompts = <><h3>{lessonHeading('prompts', language)}</h3>{translated(language, c.prompts ?? [], c.promptsTe).map((item, i) =>
     <div className="prompt-copy" key={i} lang={language}><pre>{item}</pre><button className="button secondary" onClick={() => void navigator.clipboard.writeText(item).then(() => setCopied('Copied to clipboard.')).catch(() => setCopied('Select the prompt text to copy it.'))}>Copy prompt</button></div>)}<p role="status">{copied}</p></>;
@@ -1080,7 +1142,9 @@ function LegacyLessonView({
               <>
                 <h2>Additional resources</h2>
                 <ul>{(c.resources ?? []).map(item => <li key={item.url}><a href={item.url} target="_blank" rel="noreferrer">{item.label}</a></li>)}</ul>
-                {attachedFiles.length > 0 && <div className="spaced"><PdfResourceDeck files={attachedFiles} /></div>}
+                {attachedFiles.length > 0 && <div className="spaced"><PdfResourceDeck files={attachedFiles} lessonId={student ? lesson.id : undefined} /></div>}
+                {hasReading && <ReadingConfirmation lesson={lesson} complete={Boolean(lesson.progress || lesson.readingConfirmed)} />}
+                {lesson.readingConfirmed && !lesson.progress && <p className="muted">Reading confirmed. Complete the remaining lesson activities.</p>}
               </>
             )}
           </div>
@@ -1119,7 +1183,18 @@ function LegacyLessonView({
         )}
       </div>
 
-      {!projector && <><Feedback action={action} /><div className="lesson-navigation"><button disabled={!previous || previous.access?.locked} className="button secondary" onClick={() => navigate('/app/lessons/' + previous.id)}>Previous lesson</button>{student && <button className="button primary" disabled={!!lesson.progress || action.pending} onClick={() => action.run({ path: '/learning/lessons/' + lesson.id + '/progress', method: 'PUT' })}><Check size={17} /> {lesson.progress ? 'Completed' : 'Mark as completed'}</button>}<button disabled={!next || next.access?.locked} className="button secondary" onClick={() => navigate('/app/lessons/' + next.id)}>Next lesson</button></div>{next?.access?.locked && <ReleaseBadge access={next.access} />}</>}
+      {!projector && <>
+        <Feedback action={action} />
+        <LessonCompletion lesson={lesson} course={course} />
+        <div className="lesson-navigation">
+          <button disabled={!previous || previous.access?.locked} className="button secondary" onClick={() => navigate('/app/lessons/' + previous.id)}>Previous lesson</button>
+          {student && !lesson.progress && (hasReading
+            ? <button className="button secondary" onClick={() => setTab('Resources')}>Open reading materials</button>
+            : <button className="button primary" disabled={action.pending} onClick={() => action.run({ path: '/learning/lessons/' + lesson.id + '/progress', method: 'PUT' })}><Check size={17} /> Mark as completed</button>)}
+          <button disabled={!next || next.access?.locked} className="button secondary" onClick={() => navigate('/app/lessons/' + next.id)}>Next lesson</button>
+        </div>
+        {next?.access?.locked && <ReleaseBadge access={next.access} />}
+      </>}
     </article>
   );
 }

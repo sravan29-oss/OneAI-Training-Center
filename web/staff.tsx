@@ -21,6 +21,7 @@ type Enrollment = {
   course: Pick<Course, 'title' | 'published' | 'archived' | 'status' | 'isSystemSeed'> & { createdById: string | null };
   user: User;
   completed: number;
+  progressPercent: number;
   attendance: number | null;
   assessments: number;
   average: number | null;
@@ -32,7 +33,9 @@ type Enrollment = {
     total: number;
     completed: number;
     access: AccessState;
-    lessons?: { id: string; day: number; title: string; completed: boolean }[];
+    lessons?: { id: string; day: number; title: string; completed: boolean; completedAt?: string | null;
+      readings?: { resourceKey: string; title: string; openedAt: string | null; confirmedAt: string | null;
+        verificationMethod: string | null; pagesViewed: number[]; viewingSeconds: number }[] }[];
   }[];
 };
 type StaffQuiz = { id: string; title: string; durationSeconds: number; passPercent: number; maxAttempts: number; required: boolean; lesson: LessonSummary; _count: { attempts: number }; questions: { text: string; explanation: string; difficulty: string; options: { text: string; correct: boolean }[] }[] };
@@ -139,12 +142,27 @@ function EnrollmentProgress({ item, admin }: { item: Enrollment; admin: boolean 
         }
       }}>Revoke enrollment</button>
     )}
-    <p>{item.completed} lessons completed · Attendance {item.attendance == null ? 'unrecorded' : item.attendance + '%'} · Quiz average {item.average == null ? 'unavailable' : item.average + '% across ' + item.assessments + ' attempts'}</p>
+    <p>{item.completed} lessons completed{item.progressPercent != null && ' · ' + item.progressPercent + '% course progress'} · Attendance {item.attendance == null ? 'unrecorded' : item.attendance + '%'} · Quiz average {item.average == null ? 'unavailable' : item.average + '% across ' + item.assessments + ' attempts'}</p>
     <div className="stack">{item.weekProgress.map(week => <div className="card" key={week.id}>
       <div className="list-row">
         <div><strong>Week {week.position} · {week.title}</strong><small>{week.completed} / {week.total} lessons · {week.access.locked ? unlockText(week.access) : week.access.overridden ? 'Opened by staff' : 'Available'}</small><Meter value={week.total ? 100 * week.completed / week.total : 0} /></div>
         {!item.revokedAt && (week.access.locked || week.access.overridden) && <button className="button secondary" disabled={action.pending} onClick={() => action.run({ path: '/staff/enrollments/' + item.id + '/modules/' + week.id + '/access', method: 'PUT', data: { unlocked: !week.access.overridden } })}>{week.access.overridden ? 'Restore release rule' : 'Unlock week'}</button>}
       </div>
+      {week.lessons?.some(lesson => lesson.completedAt || lesson.readings?.length) && <details className="expandable spaced">
+        <summary>Lesson completion and reading activity</summary>
+        <ul className="stack">
+          {week.lessons.filter(lesson => lesson.completedAt || lesson.readings?.length).map(lesson => <li key={lesson.id}>
+            <strong>Day {lesson.day} · {lesson.title}</strong>
+            {lesson.completedAt && <p>Lesson completed {new Date(lesson.completedAt).toLocaleString()}</p>}
+            {lesson.readings?.map(reading => <p key={reading.resourceKey}>
+              {reading.title} · {reading.openedAt ? 'Opened ' + new Date(reading.openedAt).toLocaleString() : 'Open unrecorded'}
+              {' · '}{reading.confirmedAt ? 'Confirmed by student ' + new Date(reading.confirmedAt).toLocaleString() : 'Awaiting confirmation'}
+              {reading.pagesViewed.length > 0 && ' · ' + reading.pagesViewed.length + ' pages displayed'}
+              {reading.viewingSeconds > 0 && ' · ' + reading.viewingSeconds + 's reported viewing'}
+            </p>)}
+          </li>)}
+        </ul>
+      </details>}
       {!item.revokedAt && week.lessons && week.lessons.length > 0 && (
         <div className="actions spaced">
           {week.lessons.map(l => {

@@ -47,6 +47,7 @@ model User {
   createdCourses Course[] @relation("CourseCreator")
 }
 model Student {
+  lessonReadings LessonReading[]
   workspaces LearningWorkspace[]
   conversations TutorThread[]
   doubts FacultyDoubt[]
@@ -138,6 +139,7 @@ model CourseModule {
   @@unique([courseId, position])
 }
 model Lesson {
+  readings LessonReading[]
   visible Boolean @default(false)
   managed Boolean @default(false)
   aiGenerated Boolean @default(false)
@@ -206,6 +208,21 @@ model LessonProgress {
   lesson Lesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
   completedAt DateTime @default(now())
   @@id([studentId, lessonId])
+}
+model LessonReading {
+  studentId String
+  lessonId String
+  resourceKey String
+  title String
+  openedAt DateTime?
+  confirmedAt DateTime?
+  verificationMethod String?
+  pagesViewed Int[] @default([])
+  viewingSeconds Int @default(0)
+  student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  lesson Lesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  @@id([studentId, lessonId, resourceKey])
+  @@index([lessonId])
 }
 model Bookmark {
   studentId String

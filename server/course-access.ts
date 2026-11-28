@@ -164,9 +164,9 @@ export async function requireLessonRelease(studentId: string, courseId: string, 
   ensure(!module.access.locked || day.access.overridden, 423, module.access.condition ?? 'This week is locked. Check the course schedule for its opening date.');
 }
 
-export async function accessibleLesson(user: Identity, lessonId: string) {
-  const lesson = await db.lesson.findFirst({ where: { id: lessonId, module: { course: courseScope(user) } }, include: { module: true } });
+export async function accessibleLesson(user: Identity, lessonId: string, client: Prisma.TransactionClient = db) {
+  const lesson = await client.lesson.findFirst({ where: { id: lessonId, module: { course: courseScope(user) } }, include: { module: true } });
   ensure(lesson, 404, 'Lesson unavailable');
-  if (user.roleName === 'STUDENT') await requireLessonRelease(user.id, lesson.module.courseId, lesson.moduleId, lesson.id);
+  if (user.roleName === 'STUDENT') await requireLessonRelease(user.id, lesson.module.courseId, lesson.moduleId, lesson.id, client);
   return lesson;
 }

@@ -1772,6 +1772,133 @@ input[type='radio'] {
     padding: 8px 10px;
   }
 }
+.student-portal :is(.page-title, .card, .list-row, .course-summary-body, .lesson-body, .step-info),
+.tutor-panel :is(.tutor-title-text, .tutor-msg, .tutor-citations, label),
+.pdf-viewer-shell :is(.pdf-title, .pdf-toolbar, .pdf-canvas-area) {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.student-portal .list-row > *,
+.student-portal .page-title > * {
+  min-width: 0;
+}
+.student-portal .lesson-body,
+.student-portal .resource-card {
+  line-height: 1.6;
+}
+.student-portal .lesson-body > .list-row {
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+}
+.student-portal :is(.lesson-body, .resource-card, .quiz-card) .actions {
+  flex-wrap: wrap;
+}
+.tutor-panel.card {
+  min-width: 0;
+  gap: 1rem;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: none;
+  max-height: none;
+}
+.tutor-header {
+  gap: 0.85rem 1.25rem;
+  align-items: flex-start;
+  padding-bottom: 0.85rem;
+}
+.tutor-title {
+  flex: 1 1 13rem;
+  min-width: 0;
+  align-items: flex-start;
+}
+.tutor-title .tutor-badge {
+  flex-shrink: 0;
+}
+.tutor-title-text {
+  display: grid;
+  gap: 0.25rem;
+  line-height: 1.4;
+}
+.tutor-controls {
+  margin-inline-start: auto;
+  flex-wrap: wrap;
+}
+.tutor-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(12.5rem, 100%), 1fr));
+  gap: 0.75rem;
+}
+.tutor-fields label {
+  display: grid;
+  gap: 0.35rem;
+}
+.tutor-panel select {
+  width: 100%;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+.tutor-messages {
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.75rem;
+  overscroll-behavior: contain;
+}
+.tutor-msg :is(p, li) {
+  line-height: 1.55;
+}
+.tutor-msg pre {
+  max-width: 100%;
+  overflow: auto;
+}
+.tutor-input-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: stretch;
+}
+.tutor-input-row input {
+  min-width: 0;
+}
+.pdf-viewer-shell {
+  grid-template-columns: minmax(0, 1fr);
+}
+.pdf-canvas-area {
+  display: block;
+  padding: clamp(0.5rem, 2vw, 1rem);
+}
+.pdf-canvas {
+  display: block;
+  margin-inline: auto;
+}
+.pdf-title,
+.pdf-toolbar .actions {
+  flex-wrap: wrap;
+}
+.reading-dialog {
+  width: min(29rem, calc(100% - 2rem));
+  color: var(--ink);
+}
+.reading-dialog::backdrop {
+  background: #0b15366b;
+}
+.reading-dialog .actions {
+  justify-content: flex-end;
+}
+.lesson-completion strong {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+@media (max-width: 600px) {
+  .tutor-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .tutor-controls {
+    width: 100%;
+    margin-inline-start: 0;
+  }
+  .pdf-toolbar .actions {
+    gap: 0.35rem;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;

@@ -55,7 +55,8 @@ staff.get('/students', route(async (_req, res) => {
       faculty: { select: { user: { select: userFields } } },
       student: { select: {
         user: { select: userFields },
-        progress: { select: { lessonId: true } },
+        progress: { select: { lessonId: true, completedAt: true } },
+        lessonReadings: { select: { lessonId: true, resourceKey: true, title: true, openedAt: true, confirmedAt: true, verificationMethod: true, pagesViewed: true, viewingSeconds: true } },
         attendance: { select: { status: true, lessonId: true } },
         attempts: { where: { submittedAt: { not: null } }, select: { score: true, quiz: { select: { lessonId: true } } } },
       } },
@@ -63,7 +64,14 @@ staff.get('/students', route(async (_req, res) => {
   });
   res.json(enrollments.map(({ student, ...enrollment }) => {
     const ids = new Set(enrollment.course.modules.flatMap(module => module.lessons.map(lesson => lesson.id)));
-    const completed = new Set(student.progress.map(item => item.lessonId));
+    const completed = new Map(student.progress.map(item => [item.lessonId, item.completedAt]));
+    const readings = new Map<string, typeof student.lessonReadings>();
+    for (const reading of student.lessonReadings) {
+      if (!ids.has(reading.lessonId)) continue;
+      const items = readings.get(reading.lessonId) ?? [];
+      items.push(reading);
+      readings.set(reading.lessonId, items);
+    }
     const attendance = student.attendance.filter(item => ids.has(item.lessonId));
     const present = attendance.filter(item => item.status === 'PRESENT').length;
     const recorded = attendance.filter(item => item.status !== 'EXCUSED').length;
@@ -74,15 +82,18 @@ staff.get('/students', route(async (_req, res) => {
     }));
     const startAt = enrollment.startAt ?? enrollment.createdAt;
     const states = releaseStates(enrollment.course.releaseMode, startAt, modules, enrollment.moduleOverrides.map(item => item.moduleId));
+    const completedCount = [...ids].filter(lesson => completed.has(lesson)).length;
     return {
-      ...enrollment, startAt, user: student.user, completed: [...ids].filter(lesson => completed.has(lesson)).length,
+      ...enrollment, startAt, user: student.user, completed: completedCount,
+      progressPercent: ids.size ? Math.round(100 * completedCount / ids.size) : 0,
       attendance: recorded ? Math.round(100 * present / recorded) : null, assessments: attempts.length, average,
       weekProgress: modules.map(({ lessons, ...module }, index) => ({
         ...module,
         access: states[index],
         total: lessons.length,
         completed: lessons.filter(lesson => lesson.progress.length).length,
-        lessons: lessons.map(l => ({ id: l.id, day: l.day, title: l.title, completed: l.progress.length > 0 })),
+        lessons: lessons.map(l => ({ id: l.id, day: l.day, title: l.title, completed: l.progress.length > 0,
+          completedAt: completed.get(l.id) ?? null, readings: readings.get(l.id) ?? [] })),
       })),
     };
   }));

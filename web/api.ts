@@ -120,6 +120,7 @@ export type Lesson = Omit<LessonSummary, 'progress'> & {
   path?: LessonPathState | null;
   workspace?: LessonPathState['workspace'];
   files?: TeachingFileMeta[];
+  readingConfirmed?: boolean;
   assignments: Assignment[];
   quizzes: Quiz[];
   bookmark: unknown;

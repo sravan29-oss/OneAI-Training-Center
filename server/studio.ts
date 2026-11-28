@@ -4,7 +4,7 @@ import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { actor, audit, config, courseScope, db, ensure, id, label, numeric, roles, route, serializable, studentScope, verifyLogin, type Identity } from './core.js';
 import { accessibleLesson, studentCourses } from './course-access.js';
-import { assessSectionReadiness, legacyContentToSections, sectionCategory, sectionsSchema, videoSource, type Section } from '../shared/studio.js';
+import { assessSectionReadiness, legacyContentToSections, isReadingSection, sectionCategory, sectionsSchema, videoSource, type Section } from '../shared/studio.js';
 import { finishPath, pathState } from './studio-access.js';
 import { inspectFile, localObject, readStoredFile, removeFile, signedObject, storageConfiguredMode, storeFile } from './teaching-storage.js';
 import { syncNormalizedSections } from './studio-sync.js';
@@ -971,7 +971,6 @@ studio.get('/lessons/:id/path', route(async (req, res) => {
 
 studio.put('/lessons/:id/workspace', student, route(async (req, res) => {
   const user = actor(res);
-  const lesson = await accessibleLesson(user, req.params.id);
   const input = z.object({
     section: z.string().max(80).optional(),
     note: z.string().max(12000).optional(),
@@ -980,6 +979,7 @@ studio.put('/lessons/:id/workspace', student, route(async (req, res) => {
   }).parse(req.body);
 
   const result = await serializable(async tx => {
+    const lesson = await accessibleLesson(user, req.params.id, tx);
     const state = await pathState(user.id, lesson.id, tx);
     const step = state.steps.find(s => s.id === input.section);
     if (input.section && lesson.managed) ensure(step && !step.locked, 423, step?.reason || 'Section unavailable');
@@ -987,6 +987,11 @@ studio.put('/lessons/:id/workspace', student, route(async (req, res) => {
       ensure(step, 400, 'Select a valid lesson section.');
       const cat = sectionCategory(step.kind);
       ensure(!['quiz', 'assignment'].includes(cat), 409, 'Complete the assigned activity first.');
+      const hasReadingFiles = step.files.some(file => file.visible) && await tx.teachingFile.count({
+        where: { lessonId: lesson.id, published: true, id: { in: step.files.filter(file => file.visible).map(file => file.fileId) },
+          NOT: [{ mime: { startsWith: 'video/' } }, { mime: { startsWith: 'audio/' } }] },
+      }) > 0;
+      ensure(!isReadingSection(step.kind, hasReadingFiles), 409, 'Confirm reading in the lesson resource viewer.');
       await tx.sectionProgress.upsert({
         where: { studentId_lessonId_sectionKey: { studentId: user.id, lessonId: lesson.id, sectionKey: step.id } },
         create: { studentId: user.id, lessonId: lesson.id, sectionKey: step.id, completed: true, completedAt: new Date() },
