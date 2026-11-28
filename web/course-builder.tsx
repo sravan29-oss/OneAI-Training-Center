@@ -313,7 +313,7 @@ export function VisualCourseBuilder({
       )}
       {!routeCourseId && <AdminContentAnalytics admin={admin} onOpenStudio={setStudioLessonId} />}
       {!routeCourseId && <CurriculumQualityReport />}
-      {!routeCourseId && admin && filter !== 'archived' && <CourseBuilderForm />}
+      {!routeCourseId && admin && filter !== 'archived' && <CourseBuilderForm courses={courses} />}
       {!routeCourseId && (
         <div className="card list-row">
           <div className="segmented" role="tablist" aria-label="Course status filter">
@@ -341,6 +341,7 @@ export function VisualCourseBuilder({
           <CourseBuilderCard
             key={course.id}
             course={course}
+            courses={courses}
             admin={admin}
             defaultEditOpen={Boolean(routeCourseId)}
             onOpenStudio={setStudioLessonId}
@@ -370,7 +371,7 @@ function toSlug(value: string) {
   return value.toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 100);
 }
 
-function CourseBuilderForm({ course, expanded, onExpandedChange }: { course?: Course; expanded?: boolean; onExpandedChange?: (value: boolean) => void }) {
+function CourseBuilderForm({ course, courses, expanded, onExpandedChange }: { course?: Course; courses: Course[]; expanded?: boolean; onExpandedChange?: (value: boolean) => void }) {
   const cache = useQueryClient();
   const formRef = useRef<HTMLFormElement>(null);
   const thumbFileRef = useRef<HTMLInputElement>(null);
@@ -447,6 +448,7 @@ function CourseBuilderForm({ course, expanded, onExpandedChange }: { course?: Co
               ...(sendExternalThumb ? { thumbnail: cleanThumbInput } : {}),
               duration: Number(data.get('duration') || 30),
               releaseMode: String(data.get('releaseMode') ?? 'OPEN'),
+              prerequisiteCourseId: String(data.get('prerequisiteCourseId') ?? '') || null,
               strictDays: data.get('strictDays') === 'on',
               enrollmentOpen: data.get('enrollmentOpen') === 'on',
               publicVisible: data.get('publicVisible') === 'on',
@@ -692,6 +694,14 @@ function CourseBuilderForm({ course, expanded, onExpandedChange }: { course?: Co
               Minimum attendance % (optional override)
               <input name="minAttendancePercent" type="number" min={0} max={100} defaultValue={course?.minAttendancePercent ?? ''} placeholder="Use platform setting" />
             </label>
+            <label>
+              Unlock after finishing PDFs in
+              <select name="prerequisiteCourseId" defaultValue={course?.prerequisiteCourseId ?? ''}>
+                <option value="">No prerequisite course</option>
+                {courses.filter(item => item.id !== course?.id && ((item.published && !item.archived) || item.id === course?.prerequisiteCourseId))
+                  .map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
+              </select>
+            </label>
             {course && (
               <label>
                 Workflow status
@@ -730,12 +740,14 @@ function CourseBuilderForm({ course, expanded, onExpandedChange }: { course?: Co
 
 function CourseBuilderCard({
   course,
+  courses,
   admin,
   defaultEditOpen = false,
   onOpenStudio,
   onPreview,
 }: {
   course: Course;
+  courses: Course[];
   admin: boolean;
   defaultEditOpen?: boolean;
   onOpenStudio: (lessonId: string) => void;
@@ -864,7 +876,7 @@ function CourseBuilderCard({
 
       {admin && (
         <>
-          <CourseBuilderForm course={course} expanded={editOpen} onExpandedChange={setEditOpen} />
+          <CourseBuilderForm course={course} courses={courses} expanded={editOpen} onExpandedChange={setEditOpen} />
           <CourseResourcesPanel course={course} open={resourcesOpen} onToggle={setResourcesOpen} />
           <details className="card expandable">
             <summary>Add weekly module</summary>

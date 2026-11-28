@@ -9,6 +9,7 @@ export type User = { id: string; name: string; email: string; roleName: Role; ac
 export type AccessState = { locked: boolean; condition: string | null; unlockAt: string | null; overridden: boolean };
 export type CourseStatus = 'DRAFT' | 'REVIEW' | 'PUBLISHED' | 'ARCHIVED';
 export type Course = {
+  prerequisiteCourseId?: string | null;
   id: string;
   slug: string;
   title: string;
@@ -214,6 +215,7 @@ export type FacultyDoubtItem = {
   replies: FacultyDoubtReplyItem[];
 };
 export type CourseResourceItem = {
+  completedAt?: string | null;
   id: string;
   courseId: string;
   lessonId: string | null;
@@ -235,6 +237,7 @@ export type CourseResourceItem = {
 
 export const apiBase = import.meta.env.VITE_API_URL?.replace(/\/$/, '') ?? '';
 export const resolveApiUrl = (url: string) => (url.startsWith('/api') ? apiBase + url : url);
+export const portalRoleHintKey = 'one-portal-role';
 let accessToken = '';
 let accessTokenExpiresAt = 0;
 let accessIdentity = '';
@@ -299,6 +302,14 @@ async function response(path: string, options: RequestInit = {}, token = accessT
   const headers = new Headers(options.headers);
   if (token) headers.set('Authorization', 'Bearer ' + token);
   if (typeof options.body === 'string') headers.set('Content-Type', 'application/json');
+  if (path === '/auth/logout' || path.startsWith('/auth/refresh?')) {
+    try {
+      const role = sessionStorage.getItem(portalRoleHintKey);
+      if (role) headers.set('X-One-Portal', role);
+    } catch (error) {
+      if (!(error instanceof DOMException)) throw error;
+    }
+  }
   const base = import.meta.env.VITE_SAME_ORIGIN_AUTH === '1' && path.startsWith('/auth/') ? '' : apiBase;
   return fetch(base + '/api' + path, { ...options, headers, credentials: 'include' });
 }

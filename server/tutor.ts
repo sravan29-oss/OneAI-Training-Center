@@ -6,6 +6,7 @@ import { accessibleLesson, studentCourses } from './course-access.js';
 import { pathState } from './studio-access.js';
 import { sectionCategory, sectionsSchema } from '../shared/studio.js';
 import { generateTutorResponse, aiProviderStatus, type TutorEvidence } from './ai-provider.js';
+import { extractPdfText, readStoredFile } from './teaching-storage.js';
 
 export const tutor = Router();
 tutor.use(verifyLogin);
@@ -52,7 +53,7 @@ export function rank(passages: TutorEvidence[], question: string, current?: stri
   return [];
 }
 
-async function gatherLessonEvidence(userId: string, lessonId: string, language: 'en' | 'te', requestedSection?: string) {
+async function gatherLessonEvidence(userId: string, lessonId: string, language: 'en' | 'te', requestedSection?: string, includeCourseResources = true) {
   const lesson = await db.lesson.findUniqueOrThrow({
     where: { id: lessonId },
     include: { module: { include: { course: { select: { id: true, title: true } } } } },
@@ -120,15 +121,80 @@ async function gatherLessonEvidence(userId: string, lessonId: string, language: 
     }
   }
 
-  const courseResources = await db.courseResource.findMany({
+  const courseResources = includeCourseResources ? await db.courseResource.findMany({
     where: { courseId: lesson.module.courseId, published: true, OR: [{ lessonId: lesson.id }, { lessonId: null }] },
     select: { title: true, description: true },
-  });
+  }) : [];
   for (const r of courseResources) {
     if (r.description.trim()) passages.push({ source: 'Resource: ' + r.title, kind: 'course_resource', text: r.description });
   }
 
   return { lesson, passages, currentTitle };
+}
+
+const pdfTextCache = new Map<string, Promise<string>>();
+
+function cachedPdfText(key: string): Promise<string> {
+  const cached = pdfTextCache.get(key);
+  if (cached) return cached;
+  if (pdfTextCache.size >= 24) pdfTextCache.delete(pdfTextCache.keys().next().value!);
+  const result = (async () => {
+    try {
+      const bytes = await readStoredFile(key);
+      if (!bytes) throw new Error('Course PDF is unavailable');
+      return (await extractPdfText(bytes, 60)).slice(0, 60_000);
+    } catch (error) {
+      pdfTextCache.delete(key);
+      console.warn('Tutor course PDF extraction failed', error instanceof Error ? error.name : 'UnknownError');
+      return '';
+    }
+  })();
+  pdfTextCache.set(key, result);
+  return result;
+}
+
+async function gatherCourseEvidence(userId: string, courseId: string, language: 'en' | 'te', question: string) {
+  const [course] = await studentCourses(userId, courseId);
+  ensure(course, 404, 'Course unavailable');
+  const openLessons = course.modules.flatMap(module => module.lessons.filter(lesson => !lesson.access.locked));
+  const words = tokens(question);
+  const relevance = (text: string) => [...tokens(text)].filter(word => words.has(word)).length;
+  const resources = await db.courseResource.findMany({
+    where: { courseId, published: true, OR: [{ lessonId: null }, { lessonId: { in: openLessons.map(lesson => lesson.id) } }] },
+    select: { title: true, description: true, lessonId: true, objectKey: true, bytes: true, mime: true, extractedText: true },
+    orderBy: { position: 'asc' },
+    take: 30,
+  });
+  const documents: TutorEvidence[] = [];
+  const pdfs = resources.filter(resource => !resource.lessonId && resource.objectKey && resource.mime === 'application/pdf'
+    && (resource.extractedText || (resource.bytes > 0 && resource.bytes <= 12 * 1024 * 1024)))
+    .sort((a, b) => relevance(b.title + ' ' + b.description) - relevance(a.title + ' ' + a.description))
+    .slice(0, 4);
+  for (const pdf of pdfs) {
+    const text = pdf.extractedText || await cachedPdfText(pdf.objectKey!);
+    if (text.trim()) documents.push({ source: 'Document: ' + pdf.title, kind: 'course_resource', text });
+  }
+  for (const resource of resources) {
+    if (resource.description.trim()) documents.push({ source: 'Resource: ' + resource.title, kind: 'course_resource', text: resource.description });
+  }
+
+  const candidates = [...openLessons].sort((a, b) => relevance(b.title) - relevance(a.title)).slice(0, 6);
+  const lessonEvidence: TutorEvidence[] = [];
+  for (const candidate of candidates) {
+    const { passages } = await gatherLessonEvidence(userId, candidate.id, language, undefined, false);
+    lessonEvidence.push(...passages.map(p => ({ ...p, source: 'Day ' + candidate.day + ' · ' + candidate.title + ' · ' + p.source })));
+  }
+  const passages = [...documents, ...lessonEvidence];
+  const ranked = rank(passages, question);
+  const overview = {
+    source: 'Course overview: ' + course.title,
+    kind: 'course_resource' as const,
+    text: [course.title, course.description, course.objectives, 'Duration: ' + course.duration + ' days',
+      'Available lessons: ' + openLessons.map(lesson => 'Day ' + lesson.day + ' ' + lesson.title).join('; ')].join('\n').slice(0, 1600),
+  };
+  // Keep reference excerpts available for broad and cross-language questions.
+  const evidence = ranked.length ? ranked : passages.slice(0, 4).map(p => ({ ...p, text: p.text.slice(0, 850) }));
+  return { course, evidence: [overview, ...evidence] };
 }
 
 const limiter = rateLimit({
@@ -150,8 +216,12 @@ async function enforceDailyQuota(studentId: string) {
 
 tutor.get('/threads', student, route(async (req, res) => {
   const lessonId = id.optional().parse(req.query.lessonId);
+  const courseId = id.optional().parse(req.query.courseId);
+  const user = actor(res);
+  if (courseId) ensure(await db.course.findFirst({ where: { id: courseId, ...courseScope(user) }, select: { id: true } }), 404, 'Course unavailable');
+  if (lessonId) await accessibleLesson(user, lessonId);
   const threads = await db.tutorThread.findMany({
-    where: { studentId: actor(res).id, ...(lessonId ? { lessonId } : {}) },
+    where: { studentId: user.id, course: courseScope(user), courseId, ...(courseId ? { lessonId: lessonId ?? null } : { lessonId }) },
     include: {
       lesson: { select: { id: true, day: true, title: true, module: { select: { position: true, courseId: true } } } },
       messages: { orderBy: { createdAt: 'asc' } },
@@ -178,10 +248,10 @@ tutor.get('/lessons/:id/threads', student, route(async (req, res) => {
   }));
 }));
 
-async function handleAsk(userId: string, lessonId: string | undefined, input: { question: string; language: 'en' | 'te'; section?: string; threadId?: string }) {
+async function handleAsk(userId: string, lessonId: string | undefined, input: { courseId?: string; question: string; language: 'en' | 'te'; section?: string; threadId?: string }) {
   await enforceDailyQuota(userId);
 
-  if (!lessonId) {
+  if (!lessonId && !input.courseId) {
     const enrolled = await studentCourses(userId);
     const available = enrolled.map(c => ({
       courseId: c.id,
@@ -199,31 +269,43 @@ async function handleAsk(userId: string, lessonId: string | undefined, input: { 
       threadId: null,
       answer: te
         ? 'దయచేసి ముందుగా మీరు చదువుతున్న **కోర్సు, వారం, రోజు మరియు పాఠాన్ని** ఎంచుకోండి. అప్పుడు ఆ పాఠంలోని అధికారిక సమాచారం ఆధారంగా ఖచ్చితమైన సమాధానం ఇవ్వగలను.'
-        : 'Please select your enrolled **Course, Week, Day, and Lesson** first so I can answer using that lesson’s official material.',
+        : 'Please select an enrolled **Course** so I can answer using its official material.',
       availableLessons: available,
       citations: [],
     };
   }
 
-  const accessible = await accessibleLesson({ id: userId, roleName: 'STUDENT', name: '', email: '' }, lessonId);
+  let context: {
+    courseId: string; courseName: string; weekNumber?: number; dayNumber?: number;
+    lessonId?: string; lessonTitle?: string; section: string; language: 'en' | 'te';
+  };
+  let evidence: TutorEvidence[];
+  if (lessonId) {
+    const accessible = await accessibleLesson({ id: userId, roleName: 'STUDENT', name: '', email: '' }, lessonId);
+    ensure(!input.courseId || input.courseId === accessible.module.courseId, 404, 'Lesson unavailable');
+    const { lesson, passages, currentTitle } = await gatherLessonEvidence(userId, accessible.id, input.language, input.section);
+    evidence = rank(passages, input.question, currentTitle);
+    context = {
+      courseId: lesson.module.courseId, courseName: lesson.module.course.title,
+      weekNumber: lesson.module.position, dayNumber: lesson.day, lessonId: lesson.id,
+      lessonTitle: lesson.title, section: currentTitle ?? 'Lesson Overview', language: input.language,
+    };
+  } else {
+    const { course, evidence: courseEvidence } = await gatherCourseEvidence(userId, input.courseId!, input.language, input.question);
+    evidence = courseEvidence;
+    context = { courseId: course.id, courseName: course.title, section: 'Course Overview', language: input.language };
+  }
   const thread = input.threadId
     ? await db.tutorThread.findFirst({
-        where: { id: input.threadId, studentId: userId, lessonId: accessible.id },
+        where: { id: input.threadId, studentId: userId, courseId: context.courseId, lessonId: context.lessonId ?? null },
         include: { messages: { orderBy: { createdAt: 'desc' }, take: 8 } },
       })
     : null;
   ensure(!input.threadId || thread, 404, 'Conversation unavailable');
 
-  const { lesson, passages, currentTitle } = await gatherLessonEvidence(userId, accessible.id, input.language, input.section);
-  const evidence = rank(passages, input.question, currentTitle);
-
   const response = await generateTutorResponse({
-    courseName: lesson.module.course.title,
-    weekNumber: lesson.module.position,
-    dayNumber: lesson.day,
-    lessonTitle: lesson.title,
-    currentSection: currentTitle,
-    language: input.language,
+    ...context,
+    currentSection: context.section,
     question: input.question,
     evidence,
     history: (thread?.messages ?? []).slice().reverse().map(m => ({ role: m.role as 'user' | 'assistant', text: m.text })),
@@ -235,8 +317,8 @@ async function handleAsk(userId: string, lessonId: string | undefined, input: { 
       (await tx.tutorThread.create({
         data: {
           studentId: userId,
-          courseId: lesson.module.courseId,
-          lessonId: lesson.id,
+          courseId: context.courseId,
+          lessonId: context.lessonId,
           language: input.language,
           sectionKey: input.section ?? '',
           title: input.question.slice(0, 72),
@@ -267,21 +349,13 @@ async function handleAsk(userId: string, lessonId: string | undefined, input: { 
     citations: response.citations,
     provider: response.provider,
     usedGeneralKnowledge: response.usedGeneralKnowledge,
-    context: {
-      courseId: lesson.module.courseId,
-      courseName: lesson.module.course.title,
-      weekNumber: lesson.module.position,
-      dayNumber: lesson.day,
-      lessonId: lesson.id,
-      lessonTitle: lesson.title,
-      section: currentTitle ?? 'Lesson Overview',
-      language: input.language,
-    },
+    context,
   };
 }
 
 tutor.post('/ask', student, limiter, route(async (req, res) => {
   const input = z.object({
+    courseId: id.optional(),
     lessonId: id.optional(),
     question: z.string().trim().min(2).max(1800),
     language: z.enum(['en', 'te']).default('en'),

@@ -32,9 +32,9 @@ export type TutorEvidence = {
 
 export type TutorRequest = {
   courseName: string;
-  weekNumber: number;
-  dayNumber: number;
-  lessonTitle: string;
+  weekNumber?: number;
+  dayNumber?: number;
+  lessonTitle?: string;
   currentSection?: string;
   language: 'en' | 'te';
   question: string;
@@ -67,7 +67,7 @@ function systemPrompt(language: 'en' | 'te', allowGeneral: boolean) {
     : 'Respond in clear, simple English.';
   const generalRule = allowGeneral
     ? 'If the supplied excerpts do not cover part of the question, first summarize what the official lesson material says (or state that the official lesson material does not cover that part), and then add a clearly labeled section: "Additional general AI knowledge (outside official lesson material):" so the learner can distinguish them.'
-    : 'Use ONLY the supplied official lesson evidence. Do not invent official syllabus rules, institute policies, or quiz/assignment answers. If the evidence does not answer the question, politely tell the learner to ask their faculty using Ask Faculty.';
+    : 'Use ONLY the supplied official evidence from the selected course or lesson. Do not invent official syllabus rules, institute policies, or quiz/assignment answers. If the evidence does not answer the question, politely tell the learner to ask their faculty using Ask Faculty.';
   return [
     'You are the One AI Training Center context-aware AI Tutor.',
     langRule,
@@ -80,6 +80,17 @@ function systemPrompt(language: 'en' | 'te', allowGeneral: boolean) {
 
 function unconfiguredResponse(req: TutorRequest): TutorAnswer {
   const te = req.language === 'te';
+  if (!req.lessonTitle) {
+    return {
+      configured: false,
+      answer: te
+        ? 'ప్రస్తుతం AI ట్యూటర్ అందుబాటులో లేదు. ఈ కోర్సు గురించి మీ అధ్యాపకుడిని అడగండి.'
+        : 'The AI Tutor provider is not configured. Please ask your instructor about this course.',
+      provider: 'unconfigured',
+      citations: req.evidence.map(e => ({ source: e.source, kind: e.kind })),
+      usedGeneralKnowledge: false,
+    };
+  }
   const citations = req.evidence.map(e => ({ source: e.source, kind: e.kind }));
   const refsList = citations.length
     ? '\n\n' + (te ? '**సమీక్షించాల్సిన సంబంధిత అధికారిక పాఠ్య విభాగాలు:**' : '**Relevant official lesson sections found for your review:**') +
@@ -107,7 +118,7 @@ export async function generateTutorResponse(req: TutorRequest): Promise<TutorAns
     week: req.weekNumber,
     day: req.dayNumber,
     lesson: req.lessonTitle,
-    currentSection: req.currentSection || 'Overview',
+    currentSection: req.currentSection || (req.lessonTitle ? 'Lesson Overview' : 'Course Overview'),
     officialExcerpts: req.evidence,
     studentQuestion: req.question,
   });

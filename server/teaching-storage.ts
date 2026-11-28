@@ -55,6 +55,16 @@ function stripXmlText(xml: string) {
     .trim();
 }
 
+export async function extractPdfText(buffer: Buffer, first = 60) {
+  const { PDFParse } = await import('pdf-parse');
+  const reader = new PDFParse({ data: new Uint8Array(buffer), isEvalSupported: false });
+  try {
+    return (await reader.getText({ first })).text;
+  } finally {
+    await reader.destroy();
+  }
+}
+
 export async function inspectFile(name: string, buffer: Buffer, allowedExts?: string[]) {
   const ext = extname(name).slice(1).toLowerCase();
   ensure(!allowedExts || allowedExts.includes(ext), 400, 'File format .' + (ext || 'unknown') + ' is not allowed here.');
@@ -98,14 +108,10 @@ export async function inspectFile(name: string, buffer: Buffer, allowedExts?: st
   }
 
   if (ext === 'pdf') {
-    const { PDFParse } = await import('pdf-parse');
-    const reader = new PDFParse({ data: new Uint8Array(buffer), isEvalSupported: false });
     try {
-      extracted = (await reader.getText({ first: 60 })).text;
+      extracted = await extractPdfText(buffer);
     } catch {
       ensure(false, 400, 'Upload a readable, unencrypted PDF.');
-    } finally {
-      await reader.destroy();
     }
   } else if (ext === 'docx' && archive) {
     const docXml = await archive.file('word/document.xml')?.async('string').catch(() => '');

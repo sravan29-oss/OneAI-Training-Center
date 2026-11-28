@@ -4,6 +4,7 @@ import { z } from 'zod';
 import { actor, audit, body, canReview, courseScope, date, db, email, ensure, id, label, numeric, password, roles, route, serializable, studentScope, userFields, verifyLogin } from './core.js';
 import { accessibleLesson, releaseStates } from './course-access.js';
 import { assignCourse, assignmentFields } from './enrollment.js';
+import { validateReadingPrerequisite } from './course-reading.js';
 import { lessonContent } from '../shared/content.js';
 import { finishPath } from './studio-access.js';
 import { curriculumQuality, difficulties } from '../shared/curriculum-quality.js';
@@ -184,6 +185,7 @@ const courseInput = z.object({
   languages: label.optional(),
   thumbnail: z.string().refine(v => !v || v.startsWith('https://') || v.startsWith('/api/studio/courses/'), 'Use an HTTPS or uploaded thumbnail URL').optional(),
   releaseMode: z.enum(['OPEN', 'SEQUENTIAL', 'DATE_BASED']).optional(),
+  prerequisiteCourseId: id.nullable().optional(),
   requireAllLessons: z.boolean().optional(),
   requireRequiredQuizzes: z.boolean().optional(),
   requireAllAssignments: z.boolean().optional(),
@@ -204,6 +206,7 @@ staff.post('/courses', admin, route(async (req, res) => {
   }
   const creator = actor(res);
   res.status(201).json(await db.$transaction(async tx => {
+    if (data.prerequisiteCourseId) await validateReadingPrerequisite(tx, data.prerequisiteCourseId);
     const course = await tx.course.create({
       data: {
         strictDays: true,
@@ -222,10 +225,13 @@ staff.post('/courses', admin, route(async (req, res) => {
 }));
 staff.patch('/courses/:id', admin, route(async (req, res) => {
   const data = courseInput.partial().parse(req.body);
-  const result = await db.$transaction(async tx => {
+  const result = await serializable(async tx => {
     const existing = await tx.course.findUnique({ where: { id: req.params.id } });
     ensure(existing, 404, 'Course unavailable');
     ensure(!existing.isSystemSeed, 403, 'Legacy seeded courses cannot be modified or published.');
+    if (data.prerequisiteCourseId && data.prerequisiteCourseId !== existing.prerequisiteCourseId) {
+      await validateReadingPrerequisite(tx, data.prerequisiteCourseId, existing.id);
+    }
 
     let nextArchived = data.archived ?? existing.archived;
     let nextPublished = data.published ?? existing.published;

@@ -211,10 +211,11 @@ studio.get('/courses/:id/resources', route(async (req, res) => {
     include: {
       teachingFile: { select: fileMeta },
       lesson: { select: { id: true, day: true, title: true, module: { select: { position: true, title: true } } } },
+      completions: { where: { studentId: user.id }, select: { completedAt: true } },
     },
     orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
   });
-  res.json(rows.map(({ objectKey: _storageKey, ...row }) => row));
+  res.json(rows.map(({ objectKey: _storageKey, extractedText: _text, completions, ...row }) => ({ ...row, completedAt: completions[0]?.completedAt ?? null })));
 }));
 
 studio.post('/courses/:id/resources', staff, route(async (req, res) => {
@@ -310,6 +311,7 @@ studio.post('/courses/:id/resources/upload', staff, upload.single('file'), route
           fileName: meta.name,
           mime: meta.mime,
           bytes: meta.bytes,
+          extractedText: teachingFileId ? '' : meta.extracted,
           published: fields.published !== 'false',
           downloadable: fields.downloadable !== 'false',
           position: count + 1,
@@ -351,6 +353,7 @@ studio.post('/resources/:id/replace', staff, upload.single('file'), route(async 
         fileName: meta.name,
         mime: meta.mime,
         bytes: meta.bytes,
+        extractedText: existing.teachingFileId ? '' : meta.extracted,
       },
       include: {
         teachingFile: { select: fileMeta },

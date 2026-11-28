@@ -1,5 +1,5 @@
 import type { CourseReleaseMode, Prisma } from '@prisma/client';
-import { courseScope, db, ensure, type Identity } from './core.js';
+import { courseScope, db, ensure, studentCourseScope, type Identity } from './core.js';
 
 export const moduleOrder = { position: 'asc' } as const;
 export const lessonOrder = { day: 'asc' } as const;
@@ -49,7 +49,7 @@ export function releaseStates(
 export async function studentCourses(studentId: string, courseId?: string, client: Prisma.TransactionClient = db) {
   const own = { studentId };
   const records = await client.enrollment.findMany({
-    where: { studentId, courseId, revokedAt: null, course: { published: true, archived: false, isSystemSeed: false, createdById: { not: null } } },
+    where: { studentId, courseId, revokedAt: null, course: studentCourseScope(studentId) },
     orderBy: { createdAt: 'asc' },
     include: {
       faculty: { select: { user: { select: { name: true } } } },

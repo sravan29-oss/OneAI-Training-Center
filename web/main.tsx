@@ -1,7 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
-import { api, forgetSessionAccount, installSession, onAuthExpired, onSessionRefreshed, renewSessionIfNeeded, resetSessionCache, restoreSession, setToken, type Session, type User } from './api';
+import { api, forgetSessionAccount, installSession, onAuthExpired, onSessionRefreshed, portalRoleHintKey, renewSessionIfNeeded, resetSessionCache, restoreSession, setToken, type Session, type User } from './api';
 import { Access, Public, Verification } from './public';
 import { ServerError, SessionLoading } from './ui';
 import './styles.css';
@@ -11,11 +11,9 @@ import { Auth, type AuthStatus } from './auth-context';
 
 const Portal = lazy(() => import('./portal').then(module => ({ default: module.Portal })));
 
-const ROLE_HINT_KEY = 'one-portal-role';
-
 function readRoleHint(): 'student' | 'faculty' | 'admin' | null {
   try {
-    const val = sessionStorage.getItem(ROLE_HINT_KEY);
+    const val = sessionStorage.getItem(portalRoleHintKey);
     return val === 'admin' || val === 'faculty' || val === 'student' ? val : null;
   } catch {
     return null;
@@ -23,8 +21,8 @@ function readRoleHint(): 'student' | 'faculty' | 'admin' | null {
 }
 function saveRoleHint(role?: string | null) {
   try {
-    if (role) sessionStorage.setItem(ROLE_HINT_KEY, role.toLowerCase());
-    else sessionStorage.removeItem(ROLE_HINT_KEY);
+    if (role) sessionStorage.setItem(portalRoleHintKey, role.toLowerCase());
+    else sessionStorage.removeItem(portalRoleHintKey);
   } catch {}
 }
 function ProtectedPortal({

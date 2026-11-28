@@ -76,6 +76,8 @@ test('PostgreSQL API workflow covers admin-only courses, three roles, uploads, q
   const second = await request('/auth/register', 201, { method: 'POST', data: { name: 'Second Learner', email: prefix + '-second@example.invalid', password: '12345678' } });
   const refreshHash = (cookie: string) => createHash('sha256').update(cookie.split('=')[1]).digest('hex');
   const originalSession = await db.refreshSession.findUniqueOrThrow({ where: { tokenHash: refreshHash(student.cookie) } });
+  const remainingDays = (originalSession.expiresAt.getTime() - Date.now()) / 86_400_000;
+  assert.ok(remainingDays > 29 && remainingDays <= 30);
   const updated = await request('/auth/refresh', 200, { method: 'POST', cookie: student.cookie });
   const rotatedSession = await db.refreshSession.findUniqueOrThrow({ where: { tokenHash: refreshHash(updated.cookie) } });
   assert.equal(rotatedSession.expiresAt.getTime(), originalSession.expiresAt.getTime());
@@ -181,8 +183,8 @@ test('PostgreSQL API workflow covers admin-only courses, three roles, uploads, q
   });
   assert.equal(assignment.data.studentId, studentId);
   assert.ok(assignment.data.createdAt);
-  assert.deepEqual((await request('/learning/enrollment-status', 200, { token })).data, { pending: 1 });
-  assert.deepEqual((await request('/learning/enrollment-status', 200, { token: second.data.accessToken })).data, { pending: 0 });
+  assert.deepEqual((await request('/learning/enrollment-status', 200, { token })).data, { pending: 1, locked: 0 });
+  assert.deepEqual((await request('/learning/enrollment-status', 200, { token: second.data.accessToken })).data, { pending: 0, locked: 0 });
   assert.deepEqual((await request('/learning/courses', 200, { token })).data, []);
   await request('/learning/lessons/' + day1.id, 404, { token });
 
@@ -197,7 +199,7 @@ test('PostgreSQL API workflow covers admin-only courses, three roles, uploads, q
   const enrolled = (await request('/learning/courses', 200, { token })).data.find((c: { id: string }) => c.id === createdCourse.id);
   assert.equal(enrolled?.enrollment.id, assignment.data.id);
   assert.equal(enrolled?.enrollment.status, 'ACTIVE');
-  assert.deepEqual((await request('/learning/enrollment-status', 200, { token })).data, { pending: 0 });
+  assert.deepEqual((await request('/learning/enrollment-status', 200, { token })).data, { pending: 0, locked: 0 });
   await request('/learning/lessons/' + day1.id, 200, { token });
   await request('/learning/lessons/' + day1.id, 404, { token: second.data.accessToken });
   const publicImage = await request('/studio/courses/' + createdCourse.id + '/thumbnail', 200);
@@ -337,7 +339,7 @@ test('PostgreSQL API workflow covers admin-only courses, three roles, uploads, q
   await request('/learning/lessons/' + day1.id, 200, { token });
 
   await request('/staff/courses/' + createdCourse.id, 200, { method: 'PATCH', token: adminToken, data: { published: false } });
-  assert.deepEqual((await request('/learning/enrollment-status', 200, { token })).data, { pending: 1 });
+  assert.deepEqual((await request('/learning/enrollment-status', 200, { token })).data, { pending: 1, locked: 0 });
   await request('/learning/lessons/' + day1.id, 404, { token });
   assert.ok(await db.enrollment.findUnique({ where: { id: assignment.data.id } }));
 

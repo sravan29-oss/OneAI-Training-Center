@@ -4,12 +4,13 @@ import rateLimit from 'express-rate-limit';
 import multer from 'multer';
 import PDFDocument from 'pdfkit';
 import { z } from 'zod';
-import { actor, body, courseScope, db, email, ensure, id, label, roles, route, serializable, verifyLogin } from './core.js';
+import { actor, body, courseScope, db, email, ensure, id, label, roles, route, serializable, studentCourseScope, verifyLogin } from './core.js';
 import { accessibleLesson, lessonOrder, lessonSummary, moduleOrder, requireLessonRelease, studentCourses } from './course-access.js';
 import { calculateScore, fileKind } from './rules.js';
 import { pathState, requireActivity, finishPath } from './studio-access.js';
 import { legacyContentToSections, sectionCategory, sectionsSchema } from '../shared/studio.js';
 import { readStoredFile, removeFile, storeFile } from './teaching-storage.js';
+import { coursePdfFilter, readingRequiredMessage, requireCourseReading, unfinishedCourseReading } from './course-reading.js';
 
 export const publicApi = Router();
 export const learning = Router();
@@ -77,11 +78,14 @@ learning.get('/courses', route(async (_req, res) => {
 }));
 
 learning.get('/enrollment-status', roles('STUDENT'), route(async (_req, res) => {
-  const pending = await db.enrollment.count({ where: {
-    studentId: actor(res).id, revokedAt: null,
-    course: { published: false, archived: false, isSystemSeed: false, createdById: { not: null } },
-  } });
-  res.json({ pending });
+  const studentId = actor(res).id;
+  const active = { studentId, revokedAt: null };
+  const visibleCourse = { archived: false, isSystemSeed: false, createdById: { not: null } };
+  const [pending, locked] = await Promise.all([
+    db.enrollment.count({ where: { ...active, course: { ...visibleCourse, published: false } } }),
+    db.enrollment.count({ where: { ...active, course: { ...visibleCourse, published: true, NOT: studentCourseScope(studentId) } } }),
+  ]);
+  res.json({ pending, locked });
 }));
 
 learning.get('/available-courses', roles('STUDENT'), route(async (_req, res) => {
@@ -131,6 +135,40 @@ learning.post('/courses/:id/enroll', roles('STUDENT'), route(async (req, res) =>
     return record;
   });
   res.json(enrollment);
+}));
+
+learning.post('/courses/:id/pdfs/:resourceId/finish', roles('STUDENT'), route(async (req, res) => {
+  const user = actor(res);
+  const courseId = id.parse(req.params.id);
+  const resourceId = id.parse(req.params.resourceId);
+  const progress = await serializable(async tx => {
+    const resource = await tx.courseResource.findFirst({
+      where: { id: resourceId, courseId, ...coursePdfFilter, course: courseScope(user) },
+      select: { id: true },
+    });
+    ensure(resource, 404, 'Course PDF unavailable');
+    const completion = await tx.courseResourceCompletion.upsert({
+      where: { resourceId_studentId: { resourceId, studentId: user.id } },
+      create: { resourceId, studentId: user.id },
+      update: {},
+      select: { completedAt: true },
+    });
+    const remaining = await tx.courseResource.count({
+      where: { courseId, ...coursePdfFilter, completions: { none: { studentId: user.id } } },
+    });
+    if (remaining > 0) return { ...completion, remaining, nextCourseId: null };
+    await tx.enrollment.updateMany({
+      where: { courseId, studentId: user.id, revokedAt: null, readingCompletedAt: null },
+      data: { readingCompletedAt: new Date() },
+    });
+    const next = await tx.course.findFirst({
+      where: { prerequisiteCourseId: courseId, ...courseScope(user) },
+      orderBy: { createdAt: 'asc' },
+      select: { id: true },
+    });
+    return { ...completion, remaining, nextCourseId: next?.id ?? null };
+  });
+  res.json(progress);
 }));
 
 learning.get('/lessons/:id', route(async (req, res) => {
@@ -305,11 +343,18 @@ learning.get('/submissions/:id/file', roles('STUDENT'), route(async (req, res) =
 
 learning.get('/quizzes', roles('STUDENT'), route(async (_req, res) => {
   const user = actor(res);
-  const [items, access] = await Promise.all([
-    db.quiz.findMany({ where: { lesson: { module: { course: courseScope(user) } } }, select: { ...quizFields, lesson: { select: publicLesson }, attempts: { where: { studentId: user.id }, orderBy: { number: 'desc' } } }, orderBy: { lesson: { day: 'asc' } } }),
+  const [items, access, reading] = await Promise.all([
+    db.quiz.findMany({ where: { lesson: { module: { course: courseScope(user) } } }, select: { ...quizFields, lesson: { select: { ...publicLesson, module: { select: { courseId: true } } } }, attempts: { where: { studentId: user.id }, orderBy: { number: 'desc' } } }, orderBy: { lesson: { day: 'asc' } } }),
     lessonAccessMap(user.id),
+    unfinishedCourseReading(user.id),
   ]);
-  res.json(items.filter(item => access.has(item.lesson.id)).map(item => ({ ...item, access: access.get(item.lesson.id) })));
+  res.json(items.filter(item => access.has(item.lesson.id)).map(item => {
+    const { module, ...lesson } = item.lesson;
+    const state = reading.has(module.courseId)
+      ? { locked: true, condition: readingRequiredMessage, unlockAt: null, overridden: false }
+      : access.get(lesson.id);
+    return { ...item, lesson, access: state };
+  }));
 }));
 
 learning.post('/quizzes/:id/start', roles('STUDENT'), route(async (req, res) => {
@@ -321,6 +366,7 @@ learning.post('/quizzes/:id/start', roles('STUDENT'), route(async (req, res) => 
     });
     ensure(target, 404, 'Quiz unavailable');
     const { lesson, ...quiz } = target;
+    await requireCourseReading(user.id, lesson.module.courseId, tx);
     await requireLessonRelease(user.id, lesson.module.courseId, lesson.moduleId, target.lessonId, tx);
     await requireActivity(user.id, target.lessonId, 'Quiz', tx);
     const previous = await tx.quizAttempt.findFirst({ where: { quizId: quiz.id, studentId: user.id }, orderBy: { number: 'desc' } });
@@ -351,6 +397,7 @@ learning.post('/quiz-attempts/:id/submit', roles('STUDENT'), route(async (req, r
     const attempt = await tx.quizAttempt.findFirst({ where: { id: req.params.id, studentId: user.id, quiz: { lesson: { module: { course: courseScope(user) } } } }, include: { quiz: true } });
     ensure(attempt, 404, 'Attempt unavailable');
     const lesson = await tx.lesson.findUniqueOrThrow({ where: { id: attempt.quiz.lessonId }, include: { module: true } });
+    await requireCourseReading(user.id, lesson.module.courseId, tx);
     await requireLessonRelease(user.id, lesson.module.courseId, lesson.moduleId, lesson.id, tx);
     await requireActivity(user.id, lesson.id, 'Quiz', tx);
     if (attempt.submittedAt) return attempt;

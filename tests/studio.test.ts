@@ -72,6 +72,7 @@ test('full studio workflow: course builder, uploads, PDF viewer links, video con
   const password = randomBytes(18).toString('hex');
   const passwordHash = await bcrypt.hash(password, 12);
   let createdCourseId = '';
+  let nextCourseId = '';
 
   t.after(async () => {
     server.close();
@@ -81,6 +82,7 @@ test('full studio workflow: course builder, uploads, PDF viewer links, video con
       db.contentApproval.deleteMany({ where: { actorId: { in: users.map(u => u.id) } } }),
       db.user.deleteMany({ where: { email: { startsWith: prefix } } }),
     ]);
+    if (nextCourseId) await db.course.deleteMany({ where: { id: nextCourseId } });
     if (createdCourseId) await db.course.deleteMany({ where: { id: createdCourseId } });
     await db.$disconnect();
   });
@@ -340,9 +342,34 @@ test('full studio workflow: course builder, uploads, PDF viewer links, video con
     data: { title: 'Course Intro Video', kind: 'VIDEO', url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ', language: 'English', published: true },
   })).data;
   const courseReplaceForm = new FormData();
-  courseReplaceForm.set('file', new Blob([Uint8Array.from(pdfBytesV2)], { type: 'application/pdf' }), 'syllabus-v2.pdf');
+  const syllabusText = 'Spectral calibration uses a reference signal to correct sensor drift.';
+  const syllabusPdf = await makeValidPdfBuffer(syllabusText);
+  courseReplaceForm.set('file', new Blob([Uint8Array.from(syllabusPdf)], { type: 'application/pdf' }), 'syllabus-v2.pdf');
   await req('/studio/resources/' + uploadedCourseRes.id + '/replace', 200, { method: 'POST', token: adminToken, data: courseReplaceForm });
   await req('/studio/resources/' + ytCourseRes.id, 204, { method: 'DELETE', token: adminToken });
+
+  const nextCourse = (await req('/staff/courses', 201, {
+    method: 'POST', token: adminToken,
+    data: { title: 'Advanced Studio Course', slug: prefix + '-next', description: 'Advanced AI study', duration: 7, prerequisiteCourseId: course.id },
+  })).data;
+  nextCourseId = nextCourse.id;
+  await req('/studio/courses/' + nextCourseId + '/resources', 201, {
+    method: 'POST', token: adminToken,
+    data: { title: 'Advanced reading', kind: 'LINK', url: 'https://example.com/reading', language: 'English', published: true },
+  });
+  await req('/staff/courses/' + nextCourseId, 200, { method: 'PATCH', token: adminToken, data: { published: true } });
+  await req('/staff/enrollments', 200, { method: 'POST', token: adminToken, data: { courseId: nextCourseId, studentId: studentA.id, facultyId: facultyUser.id } });
+  const enrolled = async () => (await req('/learning/courses', 200, { token: studentAToken })).data as { id: string }[];
+  assert.equal((await enrolled()).some(item => item.id === nextCourseId), false);
+  await req('/learning/quizzes/' + quiz.id + '/start', 423, { method: 'POST', token: studentAToken });
+  const finishUrl = '/learning/courses/' + course.id + '/pdfs/' + uploadedCourseRes.id + '/finish';
+  await req(finishUrl, 404, { method: 'POST', token: studentBToken });
+  const finished = (await req(finishUrl, 200, { method: 'POST', token: studentAToken })).data;
+  assert.equal(finished.remaining, 0);
+  assert.equal(finished.nextCourseId, nextCourseId);
+  assert.deepEqual((await req(finishUrl, 200, { method: 'POST', token: studentAToken })).data, finished);
+  assert.equal((await enrolled()).some(item => item.id === nextCourseId), true);
+  await req('/learning/quizzes/' + quiz.id + '/start', 200, { method: 'POST', token: studentAToken });
 
   // 7. AI Tutor RAG: honest unconfigured state + configured provider verification
   const statusUnconf = (await req('/tutor/status', 200, { token: studentAToken })).data;
@@ -383,6 +410,15 @@ test('full studio workflow: course builder, uploads, PDF viewer links, video con
   try {
     const statusConf = (await req('/tutor/status', 200, { token: studentAToken })).data;
     assert.equal(statusConf.configured, true);
+
+    const syllabusQuestion = { courseId: course.id, question: 'How does spectral calibration correct sensor drift?', language: 'en' };
+    const courseTutor = (await req('/tutor/ask', 200, { method: 'POST', token: studentAToken, data: syllabusQuestion })).data;
+    assert.equal(courseTutor.configured, true);
+    assert.ok(courseTutor.citations.some((item: { source: string }) => item.source.includes('Course Syllabus PDF')));
+    assert.ok(seenBodies.at(-1)?.includes(syllabusText));
+    const threadPath = '/tutor/threads?courseId=' + course.id;
+    assert.ok((await req(threadPath, 200, { token: studentAToken })).data.some((item: { id: string }) => item.id === courseTutor.threadId));
+    await req('/tutor/ask', 404, { method: 'POST', token: studentBToken, data: syllabusQuestion });
 
     const enTutor = (await req('/tutor/lessons/' + day1.id + '/ask', 200, { method: 'POST', token: studentAToken, data: { question: 'What does perceptron do with weights and activation threshold?', language: 'en', section: secIds.theory } })).data;
     assert.equal(enTutor.configured, true);

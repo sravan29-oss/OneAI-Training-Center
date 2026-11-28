@@ -49,7 +49,7 @@ export function Student({ courses, user }: { courses: Course[]; user: User }) {
   const [language, setLanguage] = useState<LessonLanguage>(() => localStorage.getItem('one-language') === 'te' ? 'te' : 'en');
   const historyQuery = useData<HistoryEntry[]>('/studio/history', true, 60000);
   const notesQuery = useData<HistoryEntry[]>('/studio/notes');
-  const enrollmentStatus = useData<{ pending: number }>('/learning/enrollment-status', courses.length === 0, 60_000);
+  const enrollmentStatus = useData<{ pending: number; locked?: number }>('/learning/enrollment-status', courses.length === 0, 60_000);
   const location = useLocation();
   const nextPath = location.pathname + location.search;
 
@@ -121,8 +121,9 @@ export function Student({ courses, user }: { courses: Course[]; user: User }) {
             {!courses.length ? (
               <section className="card empty spaced">
                 <BookOpen size={26} />
-                <Data query={enrollmentStatus}>{({ pending }) => pending > 0
+                <Data query={enrollmentStatus}>{({ pending, locked }) => pending > 0
                   ? <><h3>Waiting for course publication</h3><p>{pendingCourseMessage(pending)}</p></>
+                  : locked ? <h3>Assigned courses are waiting for prerequisite PDFs to be finished.</h3>
                   : <><h3>You are not enrolled in any course yet.</h3><p>Browse published training programs or contact the training center to enroll.</p></>}
                 </Data>
                 <div className="actions spaced">
@@ -377,7 +378,7 @@ function pendingCourseMessage(pending: number) {
 }
 
 function StudentCoursesPage({ courses }: { courses: Course[] }) {
-  const enrollmentStatus = useData<{ pending: number }>('/learning/enrollment-status', true, 60_000);
+  const enrollmentStatus = useData<{ pending: number; locked?: number }>('/learning/enrollment-status', true, 60_000);
   return (
     <>
       <Heading title="My courses" description="Open your enrolled courses, weekly roadmap, and study resources." />
@@ -412,8 +413,9 @@ function StudentCoursesPage({ courses }: { courses: Course[] }) {
           })}
         </div>
       ) : null}
-      <Data query={enrollmentStatus}>{({ pending }) => pending > 0
-        ? <Empty>{pendingCourseMessage(pending)} You can start learning after publication.</Empty>
+      <Data query={enrollmentStatus}>{({ pending, locked }) => pending || locked
+        ? <Empty>{pending > 0 && <p>{pendingCourseMessage(pending)} You can start learning after publication.</p>}
+          {Boolean(locked) && <p>Finish the prerequisite course PDFs to open the next assigned course.</p>}</Empty>
         : courses.length === 0 ? <Empty>You are not enrolled in any course yet. Browse available courses below or contact the training center.</Empty> : null}
       </Data>
       <AvailableCoursesSection />
@@ -451,7 +453,7 @@ function StudentCourseDetailPage({ courses }: { courses: Course[] }) {
       {resourcesQuery.data && resourcesQuery.data.length > 0 && (
         <details className="card expandable" open>
           <summary>Course reference resources ({resourcesQuery.data.length})</summary>
-          <CourseResourceList items={resourcesQuery.data} />
+          <CourseResourceList items={resourcesQuery.data} trackCompletion />
         </details>
       )}
     </div>

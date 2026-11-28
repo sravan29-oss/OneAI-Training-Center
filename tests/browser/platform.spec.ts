@@ -159,7 +159,7 @@ test('a student registers without auto-enrollment, sees empty state, then studie
     await page.getByRole('button', { name: 'Next lesson' }).click();
     await expect(page.getByRole('heading', { name: 'History and Evolution of AI' })).toBeVisible();
     await page.getByRole('link', { name: 'Learning history' }).click();
-    await expect(page.getByRole('link', { name: /introduction to artificial intelligence/i })).toBeVisible();
+    await expect(page.getByRole('link', { name: /^Day 1 · Introduction to Artificial Intelligence/i })).toBeVisible();
     await page.getByRole('button', { name: 'Sign out' }).click();
     await expect(page.getByRole('heading', { name: /build your future with/i })).toBeVisible();
   } finally {
@@ -532,6 +532,8 @@ test('studio end-to-end: admin draft workflow, filter tabs, PDF upload & viewer,
     const downloadedPdf = page.waitForEvent('download');
     await resourceCard.getByRole('button', { name: 'Download', exact: true }).first().click();
     expect((await downloadedPdf).suggestedFilename()).toBe('course-syllabus.pdf');
+    await resourceCard.getByRole('button', { name: 'Finish PDF' }).click();
+    await expect(resourceCard.getByText('Finished', { exact: true })).toBeVisible();
     const videoResource = page.getByRole('article', { name: 'Course Intro YouTube', exact: true });
     await videoResource.getByRole('button', { name: 'Preview', exact: true }).click();
     await expect(videoResource.locator('iframe')).toHaveAttribute('src', /youtube/);
@@ -571,7 +573,7 @@ test('studio end-to-end: admin draft workflow, filter tabs, PDF upload & viewer,
     await page.getByLabel('Password', { exact: true }).fill(password);
     await page.getByRole('button', { name: 'Sign in' }).click();
     await page.getByRole('link', { name: 'Courses & lessons' }).click();
-    const adminEditCard = page.locator('article').filter({ hasText: courseTitle });
+    const adminEditCard = page.locator('article.card').filter({ has: page.getByRole('heading', { name: courseTitle, exact: true }) });
     await adminEditCard.getByRole('button', { name: 'Edit course' }).click();
     await adminEditCard.getByLabel(/Upload thumbnail image/).setInputFiles({
       name: 'studio-cover-v2.png',
@@ -586,9 +588,9 @@ test('studio end-to-end: admin draft workflow, filter tabs, PDF upload & viewer,
     expect(updatedPublicEntry!.thumbnail).not.toBe(liveCourse!.thumbnail);
 
     await adminEditCard.getByRole('button', { name: 'Archive course' }).click();
-    await expect(page.locator('article').filter({ hasText: courseTitle })).toHaveCount(0);
+    await expect(adminEditCard).toHaveCount(0);
     await page.getByRole('tab', { name: /^Archived \(/ }).click();
-    await expect(page.locator('article').filter({ hasText: courseTitle }).getByRole('button', { name: 'Restore course' })).toBeVisible();
+    await expect(adminEditCard.getByRole('button', { name: 'Restore course' })).toBeVisible();
     const afterArchiveCatalog = await (await page.request.get('/api/courses')).json() as { id: string }[];
     expect(afterArchiveCatalog.some(c => c.id === createdCourse.id)).toBe(false);
 
@@ -840,7 +842,7 @@ test('portal browser refresh, session restoration, deep links, role boundaries, 
     await page.goto('/app/unknown-student-path-xyz');
     await expect(page.getByRole('heading', { name: 'Page not found' })).toBeVisible();
 
-    // Switching accounts in another tab must not silently turn this student tab into an admin portal.
+    // Signing into a different portal preserves the current student's session.
     const adminTab = await context.newPage();
     try {
       await adminTab.goto('/login/admin');
@@ -850,14 +852,9 @@ test('portal browser refresh, session restoration, deep links, role boundaries, 
       await expect(adminTab.getByRole('heading', { name: 'Platform overview' })).toBeVisible();
       const deepLink = '/app/assessments?view=all#results';
       await page.goto(deepLink);
-      await expect(page.getByRole('heading', { name: 'Student sign in' })).toBeVisible();
-      expect(new URL(page.url()).searchParams.get('next')).toBe(deepLink);
-      await expect(page.getByRole('link', { name: 'Admin login' })).toHaveAttribute('href', /next=/);
-      await page.getByLabel('Email address').fill(studentEmail);
-      await page.getByLabel('Password', { exact: true }).fill(password);
-      await page.getByRole('button', { name: 'Sign in' }).click();
       await expect(page).toHaveURL(/\/app\/assessments\?view=all#results$/);
       await expect(page.getByRole('heading', { name: 'Assessments' })).toBeVisible();
+      await expect(page.getByText('Take a knowledge check or review your completed attempts.')).toBeVisible();
     } finally {
       await adminTab.close();
     }

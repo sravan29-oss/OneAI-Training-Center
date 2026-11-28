@@ -61,6 +61,7 @@ model Student {
   attempts QuizAttempt[]
   attendance Attendance[]
   certificates Certificate[]
+  courseResourceCompletions CourseResourceCompletion[]
 }
 model Faculty {
   id String @id
@@ -77,6 +78,9 @@ model RefreshSession {
   @@index([userId])
 }
 model Course {
+  prerequisiteCourseId String?
+  prerequisiteCourse Course? @relation("CoursePdfPrerequisite", fields: [prerequisiteCourseId], references: [id], onDelete: Restrict)
+  dependentCourses Course[] @relation("CoursePdfPrerequisite")
   strictDays Boolean @default(false)
   category String @default("")
   thumbnail String @default("")
@@ -176,6 +180,7 @@ model Enrollment {
   facultyId String?
   startAt DateTime?
   revokedAt DateTime?
+  readingCompletedAt DateTime?
   course Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
   student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
   faculty Faculty? @relation(fields: [facultyId], references: [id], onDelete: SetNull)
@@ -412,13 +417,24 @@ model CourseResource {
   fileName String @default("")
   mime String @default("")
   bytes Int @default(0)
+  extractedText String @default("")
   published Boolean @default(true)
   downloadable Boolean @default(true)
+  completions CourseResourceCompletion[]
   position Int @default(0)
   createdAt DateTime @default(now())
   updatedAt DateTime @default(now()) @updatedAt
   @@index([courseId, position])
   @@index([lessonId, position])
+}
+model CourseResourceCompletion {
+  resourceId String
+  studentId String
+  completedAt DateTime @default(now())
+  resource CourseResource @relation(fields: [resourceId], references: [id], onDelete: Cascade)
+  student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  @@id([resourceId, studentId])
+  @@index([studentId])
 }
 model LessonSection {
   id String @id @default(cuid())

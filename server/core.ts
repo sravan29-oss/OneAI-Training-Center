@@ -54,7 +54,28 @@ export const actor = (res: Response): Identity => res.locals.user;
 export const route = (handler: (req: Request, res: Response) => unknown): RequestHandler =>
   (req, res, next) => { Promise.resolve().then(() => handler(req, res)).catch(next); };
 
-const days = 7 * 24 * 60 * 60 * 1000;
+const refreshSessionLifetimeMs = 30 * 24 * 60 * 60 * 1000;
+const portalRoles = ['student', 'faculty', 'admin'] as const;
+const legacyRefreshCookie = 'one_refresh';
+const portalCookie = 'one_portal';
+type PortalRole = typeof portalRoles[number];
+const refreshCookie = (role: PortalRole) => legacyRefreshCookie + '_' + role;
+const parsePortalRole = (value: unknown): PortalRole | undefined =>
+  portalRoles.find(role => role === value);
+
+function requestRefreshCookie(req: Request) {
+  const hinted = parsePortalRole(req.get('X-One-Portal'));
+  const remembered = parsePortalRole(req.cookies?.[portalCookie]);
+  const role = hinted ?? remembered;
+  if (role) {
+    const name = refreshCookie(role);
+    return typeof req.cookies?.[name] === 'string' || typeof req.cookies?.[legacyRefreshCookie] !== 'string'
+      ? name
+      : legacyRefreshCookie;
+  }
+  const available = portalRoles.filter(candidate => typeof req.cookies?.[refreshCookie(candidate)] === 'string');
+  return available.length === 1 ? refreshCookie(available[0]) : legacyRefreshCookie;
+}
 export function cookieOptions(req?: Request): CookieOptions {
   const forwarded = typeof req?.headers['x-forwarded-proto'] === 'string' && req.headers['x-forwarded-proto'].split(',')[0].trim() === 'https';
   const prodHttps = config.NODE_ENV === 'production' && Array.from(allowedOrigins).some(origin => origin.startsWith('https://'));
@@ -64,11 +85,17 @@ export function cookieOptions(req?: Request): CookieOptions {
 const hash = (token: string) => createHash('sha256').update(token).digest('hex');
 
 export function tokenResponse(res: Response, user: Identity, token: string, status = 200, req?: Request, expiresAt?: Date) {
-  res.cookie('one_refresh', token, { ...cookieOptions(req), maxAge: expiresAt ? Math.max(0, expiresAt.getTime() - Date.now()) : days });
+  const role = user.roleName.toLowerCase() as PortalRole;
+  const options = { ...cookieOptions(req), maxAge: expiresAt ? Math.max(0, expiresAt.getTime() - Date.now()) : refreshSessionLifetimeMs };
+  const source = req && requestRefreshCookie(req);
+  const remembered = parsePortalRole(req?.cookies?.[portalCookie]);
+  res.cookie(refreshCookie(role), token, options);
+  if (!expiresAt || !remembered || source === refreshCookie(remembered)) res.cookie(portalCookie, role, options);
+  if (expiresAt && source && source !== refreshCookie(role)) res.clearCookie(source, cookieOptions(req));
   const accessToken = jwt.sign({ sub: user.id }, config.JWT_SECRET, { expiresIn: '15m', issuer: 'one-ai', audience: 'one-ai-web', jwtid: randomBytes(16).toString('hex') });
   res.status(status).json({ user: { id: user.id, name: user.name, email: user.email, roleName: user.roleName }, accessToken });
 }
-export function newSession(userId: string, expiresAt = new Date(Date.now() + days)) {
+export function newSession(userId: string, expiresAt = new Date(Date.now() + refreshSessionLifetimeMs)) {
   const token = randomBytes(48).toString('base64url');
   return { token, data: { userId, tokenHash: hash(token), expiresAt } };
 }
@@ -92,15 +119,33 @@ export const roles = (...allowed: RoleName[]): RequestHandler => (req, res, next
   if (allowed.includes(actor(res).roleName)) next();
   else next(new HttpError(403, 'You do not have permission for this action'));
 };
-export const sessionHash = (req: Request) => typeof req.cookies?.one_refresh === 'string' ? hash(req.cookies.one_refresh) : '';
-export const clearSession = (res: Response, req?: Request) => res.clearCookie('one_refresh', cookieOptions(req));
+export function sessionHash(req: Request) {
+  const token = req.cookies?.[requestRefreshCookie(req)];
+  return typeof token === 'string' ? hash(token) : '';
+}
+export function clearSession(res: Response, req: Request) {
+  const name = requestRefreshCookie(req);
+  const remembered = parsePortalRole(req.cookies?.[portalCookie]);
+  res.clearCookie(name, cookieOptions(req));
+  if (!remembered || name === refreshCookie(remembered)) res.clearCookie(portalCookie, cookieOptions(req));
+}
 export const audit = (tx: Prisma.TransactionClient, user: Identity, action: string, target: string) =>
   tx.auditLog.create({ data: { actorId: user.id, action, target } });
 
 export function courseScope(user: Identity): Prisma.CourseWhereInput {
   if (user.roleName === 'ADMIN') return { isSystemSeed: false };
   if (user.roleName === 'FACULTY') return { faculty: { some: { facultyId: user.id } }, isSystemSeed: false, archived: false };
-  return { enrollments: { some: { studentId: user.id, revokedAt: null } }, published: true, archived: false, isSystemSeed: false, createdById: { not: null } };
+  return studentCourseScope(user.id);
+}
+export function studentCourseScope(studentId: string): Prisma.CourseWhereInput {
+  const enrollment = { studentId, revokedAt: null };
+  return {
+    enrollments: { some: enrollment }, published: true, archived: false, isSystemSeed: false, createdById: { not: null },
+    OR: [
+      { prerequisiteCourseId: null },
+      { prerequisiteCourse: { enrollments: { some: { ...enrollment, readingCompletedAt: { not: null } } } } },
+    ],
+  };
 }
 export function studentScope(user: Identity): Prisma.EnrollmentWhereInput {
   return user.roleName === 'FACULTY' ? { revokedAt: null, facultyId: user.id, course: courseScope(user) } : { revokedAt: null };

@@ -88,14 +88,15 @@ export function AiTutorPanel({
 
   const threadsPath = resolvedLesson
     ? '/tutor/lessons/' + encodeURIComponent(resolvedLesson.lessonId) + '/threads'
-    : '/tutor/threads';
-  const threadsQuery = useData<TutorThreadItem[]>(threadsPath, true);
+    : '/tutor/threads?courseId=' + encodeURIComponent(activeCourse?.id ?? '');
+  const threadsQuery = useData<TutorThreadItem[]>(threadsPath, Boolean(resolvedLesson || activeCourse));
   const threads = threadsQuery.data ?? [];
-  const activeThread = threads.find(t => t.id === threadId) ?? threads[0] ?? null;
+  const activeThread = threadId === '__new__' ? null : threads.find(t => t.id === threadId) ?? threads[0] ?? null;
+  const canAsk = Boolean(resolvedLesson || activeCourse);
 
   const ask = async (promptText?: string) => {
     const text = (promptText ?? question).trim();
-    if (text.length < 2) return;
+    if (busy || !canAsk || text.length < 2) return;
     setBusy(true);
     setError('');
     setPendingReply({ question: text });
@@ -110,6 +111,7 @@ export function AiTutorPanel({
         language,
         section: resolvedLesson?.currentSection,
         threadId: activeThread?.id,
+        courseId: resolvedLesson?.courseId ?? activeCourse?.id,
         lessonId: resolvedLesson?.lessonId,
       });
       if (resp.threadId) {
@@ -146,7 +148,7 @@ export function AiTutorPanel({
           <span className="tutor-badge"><Bot size={18} /></span>
           <div>
             <strong>One AI Tutor</strong>
-            <small>{resolvedLesson ? `Day ${resolvedLesson.dayNumber} · ${resolvedLesson.lessonTitle}` : 'Select a lesson to begin'}</small>
+            <small>{resolvedLesson ? `Day ${resolvedLesson.dayNumber} · ${resolvedLesson.lessonTitle}` : activeCourse?.title ?? 'Select an enrolled course'}</small>
           </div>
         </div>
         <div className="actions">
@@ -159,6 +161,7 @@ export function AiTutorPanel({
           <button
             type="button"
             className="button secondary"
+            disabled={busy}
             onClick={() => {
               setThreadId('__new__');
               setPendingReply(null);
@@ -189,24 +192,30 @@ export function AiTutorPanel({
               Course
               <select
                 value={activeCourse?.id ?? ''}
+                disabled={busy}
                 onChange={e => {
                   setSelectedCourseId(e.target.value);
                   setSelectedWeek(1);
                   setSelectedLessonId('');
                   setThreadId('');
+                  setPendingReply(null);
+                  setError('');
                 }}
               >
                 {courses.map(c => <option key={c.id} value={c.id}>{c.title}</option>)}
               </select>
             </label>
             <label>
-              Week
+              Week (optional)
               <select
                 value={activeModule?.position ?? 1}
+                disabled={busy}
                 onChange={e => {
                   setSelectedWeek(Number(e.target.value));
                   setSelectedLessonId('');
                   setThreadId('');
+                  setPendingReply(null);
+                  setError('');
                 }}
               >
                 {activeModules.map(m => (
@@ -217,15 +226,18 @@ export function AiTutorPanel({
               </select>
             </label>
             <label>
-              Day & Lesson
+              Day & Lesson (optional)
               <select
                 value={selectedLessonId}
+                disabled={busy}
                 onChange={e => {
                   setSelectedLessonId(e.target.value);
                   setThreadId('');
+                  setPendingReply(null);
+                  setError('');
                 }}
               >
-                <option value="">Choose an unlocked lesson…</option>
+                <option value="">Whole course</option>
                 {unlockedLessons.map(l => (
                   <option key={l.id} value={l.id}>Day {l.day} · {l.title}</option>
                 ))}
@@ -283,12 +295,12 @@ export function AiTutorPanel({
                   ? `మీరు ప్రస్తుతం "${resolvedLesson.lessonTitle}" చదువుతున్నారు. ఈ పాఠంలోని సిద్ధాంతం, PDF నోట్స్, లేదా ఉదాహరణల గురించి ఏదైనా అడగండి.`
                   : `You are studying "${resolvedLesson.lessonTitle}". Ask for simpler explanations, Telugu translations, practical hints, or references from uploaded PDFs.`
                 : language === 'te'
-                  ? 'ప్రారంభించడానికి పైనుంచి మీ కోర్సు, వారం మరియు పాఠాన్ని ఎంచుకోండి.'
-                  : 'Select an enrolled course, week, and unlocked lesson above to begin a grounded study session.'}
+                  ? canAsk ? 'ఎంచుకున్న కోర్సు లేదా దాని PDFల గురించి అడగండి. నిర్దిష్ట సమాధానం కోసం పాఠాన్ని ఎంచుకోండి.' : 'ప్రశ్నలు అడగడానికి ఒక కోర్సులో చేరండి.'
+                  : canAsk ? 'Ask about the selected course and its published PDFs. Choose a lesson to focus the answer.' : 'Enroll in a course to start asking questions.'}
             </p>
             <div className="tutor-starters">
               {starters.map(s => (
-                <button key={s} type="button" className="button secondary" disabled={busy} onClick={() => void ask(s)}>
+                <button key={s} type="button" className="button secondary" disabled={busy || !canAsk} onClick={() => void ask(s)}>
                   {s}
                 </button>
               ))}
@@ -324,7 +336,7 @@ export function AiTutorPanel({
                   {pendingReply.answer ? (
                     <RichRenderer content={pendingReply.answer} language={language} />
                   ) : (
-                    <p className="muted tutor-thinking" role="status"><span className="typing-dots" aria-hidden="true"><i /><i /><i /></span>Searching published lesson sections & PDF notes…</p>
+                    <p className="muted tutor-thinking" role="status"><span className="typing-dots" aria-hidden="true"><i /><i /><i /></span>Searching published course materials…</p>
                   )}
                 </div>
               </>
@@ -345,11 +357,13 @@ export function AiTutorPanel({
         <input
           value={question}
           onChange={e => setQuestion(e.target.value)}
-          placeholder={language === 'te' ? 'ఈ పాఠం గురించి మీ సందేహం అడగండి…' : 'Ask a question about this lesson…'}
+          placeholder={resolvedLesson
+            ? language === 'te' ? 'ఈ పాఠం గురించి మీ సందేహం అడగండి…' : 'Ask a question about this lesson…'
+            : language === 'te' ? 'ఈ కోర్సు లేదా PDF గురించి అడగండి…' : 'Ask about this course or its PDFs…'}
           maxLength={1800}
-          disabled={busy}
+          disabled={busy || !canAsk}
         />
-        <button type="submit" className="button primary" disabled={busy || question.trim().length < 2}>
+        <button type="submit" className="button primary" disabled={busy || !canAsk || question.trim().length < 2}>
           <Send size={16} /> Send
         </button>
       </form>
