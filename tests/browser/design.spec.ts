@@ -8,7 +8,7 @@ import { PrismaClient } from '@prisma/client';
 import { PrismaPg } from '@prisma/adapter-pg';
 
 test.use({ launchOptions: { args: ['--enable-unsafe-swiftshader'] } });
-const widths = [320, 360, 375, 390, 430, 768, 1024, 1440];
+const widths = [320, 360, 375, 390, 414, 430, 768, 1024, 1280, 1440, 1920];
 async function screenshotPath(name: string) {
   const directory =
     process.env.CAPTURE_UI === 'true'
@@ -28,6 +28,7 @@ test('landing renders a real desktop scene, mobile fallback and API courses at e
     response.url().endsWith('/api/courses'),
   );
   await page.goto('/');
+  const intro = page.getByRole('dialog', { name: 'Welcome to One AI Training Center' });
   const catalog = (await (await catalogResponse).json()) as { title: string }[];
   await expect(
     page.getByRole('heading', {
@@ -53,6 +54,7 @@ test('landing renders a real desktop scene, mobile fallback and API courses at e
   await expect(page.locator('[data-scene="webgl"] canvas')).toBeVisible({
     timeout: 20000,
   });
+  await page.setViewportSize({ width: 1440, height: 1000 });
   for (const section of await page.locator('.premium-section').all()) {
     await section.scrollIntoViewIfNeeded();
     await page.waitForTimeout(100);
@@ -83,7 +85,48 @@ test('landing renders a real desktop scene, mobile fallback and API courses at e
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await expect(page.locator('[data-scene="fallback"]')).toBeVisible();
   await expect(page.locator('canvas')).toHaveCount(0);
+  await page.reload();
+  await expect(page.locator('.premium-hero')).toBeVisible();
+  await expect(intro).toBeHidden();
   expect(errors).toEqual([]);
+});
+
+test('homepage introduction dismisses itself, respects reduced motion and skips deep links', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/', { waitUntil: 'commit' });
+  const intro = page.locator('.home-intro');
+  await expect(intro).toBeVisible();
+  await expect(intro).toBeHidden({ timeout: 6000 });
+  await page.reload();
+  await expect(page.locator('.premium-hero')).toBeVisible();
+  await expect(intro).toBeHidden();
+  await page.evaluate(() => sessionStorage.removeItem('one-ai-home-intro'));
+  await page.emulateMedia({ reducedMotion: 'reduce' });
+  await page.reload();
+  await expect(page.locator('.premium-hero')).toBeVisible();
+  await expect(intro).toBeHidden();
+  await page.emulateMedia({ reducedMotion: 'no-preference' });
+  await page.goto('/curriculum');
+  await expect(page.getByRole('heading', { name: 'Courses & curriculum' })).toBeVisible();
+  await page.getByLabel('One AI Training Center home').first().click();
+  await expect(page.locator('.premium-hero')).toBeVisible();
+  await expect(intro).toBeHidden();
+  await page.goto('/', { waitUntil: 'commit' });
+  await page.getByRole('button', { name: 'Skip intro' }).click();
+  await expect(intro).toBeHidden();
+});
+
+test('public information and access pages fit narrow screens and wide desktops', async ({ page }) => {
+  const routes = ['/about', '/benefits', '/contact', '/curriculum', '/program', '/methodology',
+    '/register', '/login/student', '/login/faculty', '/login/admin', '/verify'];
+  for (const route of routes) {
+    await page.goto(route);
+    await expect(page.getByRole('heading', { level: 1 }).first()).toBeVisible();
+    for (const width of widths) {
+      await page.setViewportSize({ width, height: 900 });
+      expect(await page.evaluate(() => document.documentElement.scrollWidth), route).toBeLessThanOrEqual(width);
+    }
+  }
 });
 
 test('admin, faculty and student portals remain usable at all requested widths', async ({
@@ -132,6 +175,18 @@ test('admin, faculty and student portals remain usable at all requested widths',
       await page.getByRole('button', { name: 'Collapse navigation' }).click();
       await expect(page.locator('.portal')).toHaveClass(/portal-collapsed/);
       await page.getByRole('button', { name: 'Expand navigation' }).click();
+      const routes = await page.getByRole('navigation', { name: 'Portal navigation' })
+        .getByRole('link').evaluateAll(links => links.map(link => link.getAttribute('href')!));
+      for (const route of routes) {
+        await page.goto(route);
+        await expect(page.locator('.portal-main h1').first()).toBeVisible();
+        for (const width of widths) {
+          await page.setViewportSize({ width, height: 900 });
+          expect(await page.evaluate(() => document.documentElement.scrollWidth), route).toBeLessThanOrEqual(width);
+        }
+      }
+      await page.goto('/app');
+      await expect(page.locator('.portal-main h1').first()).toBeVisible();
       for (const width of widths) {
         await page.setViewportSize({ width, height: 1000 });
         await expect

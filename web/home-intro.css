@@ -1,0 +1,38 @@
+.home-intro {
+  position: fixed;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  background: radial-gradient(ellipse at 50% 48%, #154478, #0d2045 42%, #07142b 76%);
+  color: #fff;
+}
+.home-intro[open] {
+  display: grid;
+  place-items: center;
+  animation: intro-away .36s ease-in 3.1s forwards;
+}
+.home-intro::backdrop { background: transparent; }
+.intro-stage { position: relative; display: grid; place-items: center; width: min(96vw, 850px); }
+.intro-network { grid-area: 1/1; width: 100%; overflow: visible; animation: network-gather .65s ease-in 1.65s both; }
+.intro-network text { fill: #e4f4ff; font: 600 13px system-ui, sans-serif; animation: node-light .45s .35s both; }
+.intro-orbits { fill: none; stroke: #79c6ff50; stroke-dasharray: 2 7; transform-origin: center; animation: orbit-turn 2.2s ease-out both; }
+.intro-wire { fill: none; stroke: #76dcff; stroke-width: 1.4; stroke-dasharray: 1; animation: connect-wire .85s ease-out both; }
+.intro-dot, .intro-core { fill: #bdffff; filter: drop-shadow(0 0 6px #56d7f2); animation: node-light .45s .15s both; }
+.intro-core { filter: drop-shadow(0 0 15px #77eaff); }
+.intro-brand { grid-area: 1/1; display: grid; justify-items: center; gap: .6rem; animation: brand-reveal .55s 1.76s both; }
+.intro-brand img { width: clamp(145px, 29vw, 230px); height: auto; padding: 10px 17px; border-radius: 16px; background: #f7fbff; box-shadow: 0 0 55px #58baff44; }
+.intro-brand strong { margin-top: 9px; font-size: clamp(.9rem, 2.7vw, 1.45rem); letter-spacing: .13em; }
+.intro-brand small { font-size: .67rem; letter-spacing: .15em; color: #abdbfc; }
+.intro-skip { position: absolute; right: max(20px, env(safe-area-inset-right)); bottom: max(24px, env(safe-area-inset-bottom)); display: flex; gap: 9px; align-items: center; min-height: 44px; padding: 0 18px; color: white; background: #ffffff12; border: 1px solid #bfd9ff66; border-radius: 24px; }
+@keyframes connect-wire { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
+@keyframes node-light { from { opacity: 0; } to { opacity: 1; } }
+@keyframes orbit-turn { from { transform: rotate(-12deg); opacity: 0; } to { transform: rotate(4deg); opacity: 1; } }
+@keyframes network-gather { from { transform: scale(1); opacity: 1; } to { transform: scale(.42); opacity: 0; } }
+@keyframes brand-reveal { from { opacity: 0; transform: scale(.95); } to { opacity: 1; transform: scale(1); } }
+@keyframes intro-away { to { opacity: 0; } }

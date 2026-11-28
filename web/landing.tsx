@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { useData, type Course } from './api';
 import { CourseThumbnail } from './course-thumbnail';
+import { HomeIntro } from './home-intro';
 import { Data, Empty } from './ui';
 
 const NeuralScene = lazy(() => import('./neural-scene'));
@@ -206,6 +207,7 @@ const journey = [
 export default function LandingPage() {
   return (
     <>
+      <HomeIntro />
       <section className="premium-hero">
         <div className="hero-grid-texture" />
         <div className="wrap premium-hero-grid">
