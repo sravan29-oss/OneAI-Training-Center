@@ -76,6 +76,14 @@ learning.get('/courses', route(async (_req, res) => {
   res.json(courses);
 }));
 
+learning.get('/enrollment-status', roles('STUDENT'), route(async (_req, res) => {
+  const pending = await db.enrollment.count({ where: {
+    studentId: actor(res).id, revokedAt: null,
+    course: { published: false, archived: false, isSystemSeed: false, createdById: { not: null } },
+  } });
+  res.json({ pending });
+}));
+
 learning.get('/available-courses', roles('STUDENT'), route(async (_req, res) => {
   const user = actor(res);
   res.json(await db.course.findMany({
@@ -118,7 +126,9 @@ learning.post('/courses/:id/enroll', roles('STUDENT'), route(async (req, res) =>
     const course = await tx.course.findFirst({ where: { id: courseId, published: true, archived: false, publicVisible: true, enrollmentOpen: true, isSystemSeed: false, createdById: { not: null } }, select: { id: true } });
     ensure(course, 404, 'This course is not currently open for enrollment.');
     await tx.enrollment.createMany({ data: { courseId, studentId: user.id }, skipDuplicates: true });
-    return tx.enrollment.findUnique({ where: { courseId_studentId: { studentId: user.id, courseId } } });
+    const record = await tx.enrollment.findUnique({ where: { courseId_studentId: { studentId: user.id, courseId } } });
+    ensure(record && !record.revokedAt, 403, 'Enrollment is unavailable. Contact the training center.');
+    return record;
   });
   res.json(enrollment);
 }));
@@ -370,8 +380,12 @@ learning.get('/quiz-attempts/:id', roles('STUDENT'), route(async (req, res) => {
   const attempt = await db.quizAttempt.findFirst({ where: { id: req.params.id, studentId: actor(res).id, submittedAt: { not: null } }, include: { answers: true, quiz: true } });
   ensure(attempt, 404, 'Attempt results unavailable');
   await accessibleLesson(actor(res), attempt.quiz.lessonId);
-  const questions = await db.question.findMany({ where: { quizId: attempt.quizId, revision: attempt.revision }, orderBy: { position: 'asc' }, include: { options: { orderBy: { position: 'asc' } } } });
-  res.json({ ...attempt, quiz: { ...attempt.quiz, revision: attempt.revision, questions } });
+  const questions = await db.question.findMany({
+    where: { quizId: attempt.quizId, revision: attempt.revision },
+    orderBy: { position: 'asc' },
+    select: { id: true, text: true, options: { orderBy: { position: 'asc' }, select: { id: true, text: true } } },
+  });
+  res.json({ id: attempt.id, score: attempt.score, passed: attempt.passed, answers: attempt.answers, quiz: { id: attempt.quizId, title: attempt.quiz.title, questions } });
 }));
 
 learning.get('/announcements', route(async (_req, res) => {

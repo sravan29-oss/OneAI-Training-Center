@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { useState } from 'react';
+import { readAccessTokenExpiry } from '../shared/session';
 import type { LessonContent } from '../shared/content';
 import type { ReadinessSummary, Resource, Section } from '../shared/studio';
 
@@ -235,6 +236,9 @@ export type CourseResourceItem = {
 export const apiBase = import.meta.env.VITE_API_URL?.replace(/\/$/, '') ?? '';
 export const resolveApiUrl = (url: string) => (url.startsWith('/api') ? apiBase + url : url);
 let accessToken = '';
+let accessTokenExpiresAt = 0;
+let accessIdentity = '';
+const sessionAccountKey = 'one-portal-account';
 let refreshing: Promise<RestoreOutcome> | undefined;
 let bootstrapPromise: Promise<RestoreOutcome> | undefined;
 const expiredListeners = new Set<() => void>();
@@ -242,7 +246,36 @@ const sessionListeners = new Set<(session: Session) => void>();
 
 export type RestoreOutcome = { session: Session | null; expired: boolean };
 
-export const setToken = (token: string) => { accessToken = token; };
+export function setToken(token: string) {
+  accessToken = token;
+  accessTokenExpiresAt = readAccessTokenExpiry(token);
+}
+export function installSession(session: Session) {
+  setToken(session.accessToken);
+  accessIdentity = session.user.id + ':' + session.user.roleName;
+  try {
+    sessionStorage.setItem(sessionAccountKey, session.user.id);
+  } catch (error) {
+    if (!(error instanceof DOMException)) throw error;
+  }
+}
+
+export function forgetSessionAccount() {
+  try {
+    sessionStorage.removeItem(sessionAccountKey);
+  } catch (error) {
+    if (!(error instanceof DOMException)) throw error;
+  }
+}
+
+function expectedAccount() {
+  try {
+    return sessionStorage.getItem(sessionAccountKey);
+  } catch (error) {
+    if (!(error instanceof DOMException)) throw error;
+    return null;
+  }
+}
 export function resetSessionCache(session?: Session | null) {
   bootstrapPromise = session ? Promise.resolve({ session, expired: false }) : undefined;
 }
@@ -262,11 +295,12 @@ export function isTemporaryError(error: unknown) {
   if (!(error instanceof ApiError)) return true;
   return error.status === 0 || error.status >= 500 || error.status === 429;
 }
-async function response(path: string, options: RequestInit = {}) {
+async function response(path: string, options: RequestInit = {}, token = accessToken) {
   const headers = new Headers(options.headers);
-  if (accessToken) headers.set('Authorization', 'Bearer ' + accessToken);
+  if (token) headers.set('Authorization', 'Bearer ' + token);
   if (typeof options.body === 'string') headers.set('Content-Type', 'application/json');
-  return fetch(apiBase + '/api' + path, { ...options, headers, credentials: 'include' });
+  const base = import.meta.env.VITE_SAME_ORIGIN_AUTH === '1' && path.startsWith('/auth/') ? '' : apiBase;
+  return fetch(base + '/api' + path, { ...options, headers, credentials: 'include' });
 }
 function fallbackHttpError(status: number, fallback: string) {
   if (status === 401) return 'Please sign in again to continue.';
@@ -283,28 +317,38 @@ async function check(result: Response) {
   }
   return result;
 }
+async function withSessionLock<T>(request: () => Promise<T>): Promise<T> {
+  return navigator.locks ? navigator.locks.request('one-ai-session-refresh', request) : request();
+}
+
 async function refreshDetailed(): Promise<RestoreOutcome> {
-  const request = () => response('/auth/refresh?restore=1', { method: 'POST' });
-  // Tabs share a rotating cookie. Hold the origin lock until the response installs its replacement.
-  const result = await check(await (navigator.locks ? navigator.locks.request('one-ai-session-refresh', request) : request()));
+  const result = await check(await response('/auth/refresh?restore=1', { method: 'POST' }, ''));
   if (result.status === 204) {
     return { session: null, expired: result.headers.get('X-Session-Expired') === '1' };
   }
-  const session: Session = await result.json();
-  setToken(session.accessToken);
+  const { accessToken: token }: Session = await result.json();
+  const profile = await response('/auth/me', {}, token);
+  if (profile.status === 401) return { session: null, expired: true };
+  const session: Session = { accessToken: token, user: await (await check(profile)).json() };
+  // A different tab can sign in as another account while this tab is open.
+  // Only an explicit sign-in can change the account already selected in this tab.
+  const expected = expectedAccount();
+  if (expected && expected !== session.user.id) return { session: null, expired: true };
+  installSession(session);
   resetSessionCache(session);
   sessionListeners.forEach(fn => fn(session));
   return { session, expired: false };
 }
 function refreshSession() {
   if (!refreshing) {
-    refreshing = refreshDetailed()
+    refreshing = withSessionLock(refreshDetailed)
       .finally(() => { refreshing = undefined; });
   }
   return refreshing;
 }
 function expireSession() {
   setToken('');
+  accessIdentity = '';
   resetSessionCache();
   expiredListeners.forEach(fn => fn());
 }
@@ -312,6 +356,10 @@ export async function refresh() {
   const { session } = await refreshSession();
   if (!session && accessToken) expireSession();
   return session;
+}
+export async function renewSessionIfNeeded() {
+  if (!accessToken || !accessTokenExpiresAt || accessTokenExpiresAt - Date.now() > 90_000) return;
+  await refresh();
 }
 export function restoreSession(force = false): Promise<RestoreOutcome> {
   if (force) bootstrapPromise = undefined;
@@ -325,12 +373,14 @@ export function restoreSession(force = false): Promise<RestoreOutcome> {
 }
 async function authenticatedResponse(path: string, options?: RequestInit) {
   const sentToken = accessToken;
-  let result = await response(path, options);
+  const sentIdentity = accessIdentity;
+  const changesCookie = ['/auth/login', '/auth/register', '/auth/logout'].includes(path);
+  let result = await (changesCookie ? withSessionLock(() => response(path, options)) : response(path, options));
   if (result.status === 401 && (!path.startsWith('/auth/') || path === '/auth/me')) {
     if (sentToken === accessToken && !await refresh()) {
       throw new ApiError(401, 'Please sign in again');
     }
-    if (accessToken) result = await response(path, options);
+    if (accessToken && sentIdentity === accessIdentity) result = await response(path, options);
   }
   return check(result);
 }
@@ -348,6 +398,7 @@ export async function authenticatedBlob(path: string): Promise<Blob> {
 export async function uploadWithProgress<T>(path: string, data: FormData, onProgress?: (percent: number) => void, retried = false): Promise<T> {
   return new Promise((resolve, reject) => {
     const sentToken = accessToken;
+    const sentIdentity = accessIdentity;
     const xhr = new XMLHttpRequest();
     xhr.open('POST', apiBase + '/api' + path);
     xhr.withCredentials = true;
@@ -361,7 +412,7 @@ export async function uploadWithProgress<T>(path: string, data: FormData, onProg
       if (xhr.status === 401 && !retried) {
         try {
           const refreshed = sentToken === accessToken ? await refresh() : accessToken;
-          if (refreshed) {
+          if (refreshed && sentIdentity === accessIdentity) {
             resolve(await uploadWithProgress<T>(path, data, onProgress, true));
             return;
           }

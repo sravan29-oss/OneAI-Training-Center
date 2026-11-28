@@ -12,7 +12,7 @@ import { readStoredFile, removeFile } from './teaching-storage.js';
 export const staff = Router();
 staff.use(verifyLogin, roles('FACULTY', 'ADMIN'));
 const admin = roles('ADMIN');
-const enrollmentFields = { id: true, courseId: true, studentId: true, facultyId: true, startAt: true, createdAt: true } as const;
+const enrollmentFields = { id: true, courseId: true, studentId: true, facultyId: true, startAt: true, createdAt: true, revokedAt: true } as const;
 const lessonFields = { id: true, title: true, day: true } as const;
 
 staff.get('/overview', route(async (_req, res) => {
@@ -25,7 +25,7 @@ staff.get('/overview', route(async (_req, res) => {
   const assignedStudentLessons = user.roleName === 'FACULTY' ? {
     OR: courseIds.map(({ courseId }) => ({
       lesson: { module: { courseId } },
-      student: { enrollments: { some: { courseId, facultyId: user.id } } },
+      student: { enrollments: { some: { courseId, facultyId: user.id, revokedAt: null } } },
     })),
   } : {};
   const [students, courses, lessons, assignments, quizzes, progress, attendance, faculty] = await Promise.all([
@@ -45,10 +45,10 @@ staff.get('/overview', route(async (_req, res) => {
 staff.get('/students', route(async (_req, res) => {
   const user = actor(res);
   const enrollments = await db.enrollment.findMany({
-    where: studentScope(user), orderBy: { createdAt: 'desc' },
+    where: user.roleName === 'ADMIN' ? {} : studentScope(user), orderBy: { createdAt: 'desc' },
     select: {
       ...enrollmentFields,
-      course: { select: { title: true, releaseMode: true, modules: { orderBy: { position: 'asc' }, select: { id: true, title: true, position: true, lessons: { orderBy: { day: 'asc' }, select: { id: true, day: true, title: true } } } } } },
+      course: { select: { title: true, published: true, archived: true, status: true, isSystemSeed: true, createdById: true, releaseMode: true, modules: { orderBy: { position: 'asc' }, select: { id: true, title: true, position: true, lessons: { orderBy: { day: 'asc' }, select: { id: true, day: true, title: true } } } } } },
       moduleOverrides: { select: { moduleId: true } },
       lessonOverrides: { select: { lessonId: true, reason: true } },
       faculty: { select: { user: { select: userFields } } },
@@ -140,6 +140,17 @@ staff.post('/enrollments', admin, route(async (req, res) => {
 staff.post('/enrollments/bulk', admin, route(async (req, res) => {
   const input = assignmentFields.extend({ studentIds: z.array(id).min(1).max(100), facultyId: id.nullable(), startAt: date }).parse(req.body);
   res.json(await assignCourse(actor(res), input));
+}));
+staff.post('/enrollments/:id/revoke', admin, route(async (req, res) => {
+  const enrollmentId = id.parse(req.params.id);
+  await serializable(async tx => {
+    const enrollment = await tx.enrollment.findUnique({ where: { id: enrollmentId }, select: { revokedAt: true } });
+    ensure(enrollment, 404, 'Enrollment unavailable');
+    if (enrollment.revokedAt) return;
+    await tx.enrollment.update({ where: { id: enrollmentId }, data: { revokedAt: new Date() } });
+    await audit(tx, actor(res), 'enrollment.revoke', enrollmentId);
+  });
+  res.status(204).end();
 }));
 staff.put('/enrollments/:id/modules/:moduleId/access', route(async (req, res) => {
   const { unlocked } = z.object({ unlocked: z.boolean() }).parse(req.body);
@@ -458,7 +469,7 @@ staff.post('/announcements', route(async (req, res) => {
   else ensure(user.roleName === 'ADMIN', 403, 'Choose an assigned course');
   const item = await db.$transaction(async tx => {
     const announcement = await tx.announcement.create({ data: { ...data, authorId: user.id } });
-    const users = await tx.user.findMany({ where: { active: true, ...(data.courseId && { student: { enrollments: { some: { courseId: data.courseId } } } }) }, select: { id: true } });
+    const users = await tx.user.findMany({ where: { active: true, ...(data.courseId && { student: { enrollments: { some: { courseId: data.courseId, revokedAt: null } } } }) }, select: { id: true } });
     await tx.notification.createMany({ data: users.map(recipient => ({ userId: recipient.id, message: data.title })) });
     return announcement;
   });

@@ -11,6 +11,7 @@ const trustedOrigin = route((req, res) => {
   res.status(204).end();
 });
 auth.use((req, res, next) => {
+  res.setHeader('Cache-Control', 'private, no-store');
   if (req.method === 'POST' && req.headers.origin && !isAllowedOrigin(req.headers.origin)) {
     res.status(403).json({ error: 'Invalid web origin' });
   } else next();
@@ -59,9 +60,9 @@ auth.post('/refresh', route(async (req, res) => {
     const record = await tx.refreshSession.findUnique({ where: { tokenHash }, include: { user: true } });
     if (!record || record.expiresAt <= new Date() || !record.user.active) return null;
     await tx.refreshSession.delete({ where: { id: record.id } });
-    const session = newSession(record.userId);
+    const session = newSession(record.userId, record.expiresAt);
     await tx.refreshSession.create({ data: session.data });
-    return { user: record.user, token: session.token };
+    return { user: record.user, token: session.token, expiresAt: record.expiresAt };
   }) : null;
   if (!result) {
     if (tokenHash) {
@@ -74,7 +75,7 @@ auth.post('/refresh', route(async (req, res) => {
     }
   }
   ensure(result, 401, 'Please sign in again');
-  tokenResponse(res, result.user, result.token, 200, req);
+  tokenResponse(res, result.user, result.token, 200, req, result.expiresAt);
 }));
 auth.post('/logout', route(async (req, res) => {
   await db.refreshSession.deleteMany({ where: { tokenHash: sessionHash(req) } });

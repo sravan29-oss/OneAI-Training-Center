@@ -17,7 +17,8 @@ type Enrollment = {
   faculty: { user: User } | null;
   startAt: string;
   createdAt: string;
-  course: { title: string };
+  revokedAt: string | null;
+  course: Pick<Course, 'title' | 'published' | 'archived' | 'status' | 'isSystemSeed'> & { createdById: string | null };
   user: User;
   completed: number;
   attendance: number | null;
@@ -65,6 +66,7 @@ export function Staff({ courses, user }: { courses: Course[]; user: User }) {
     <Route path="lessons" element={<StaffLessonsIndex courses={courses} />} />
     <Route path="assignments" element={<ManageAssignments lessons={lessons} />} />
     <Route path="quizzes" element={<ManageQuizzes lessons={lessons} />} />
+    <Route path="assessments" element={<ManageQuizzes lessons={lessons} />} />
     <Route path="doubts" element={<><Heading title="Student questions & doubts" description="Filter lesson questions by student, course, week, day, or status and respond directly." /><FacultyDoubtsPage courses={courses} user={user} /></>} />
     <Route path="attendance" element={<Attendance lessons={lessons} />} />
     <Route path="users" element={admin ? <UsersPage courses={courses} /> : <AccessDenied role={user.roleName} required="Admin" nextPath={nextPath} />} />
@@ -88,7 +90,7 @@ function Students({ courses, admin }: { courses: Course[]; admin: boolean }) {
   const users = useData<User[]>('/staff/users', admin);
   return <><Heading title="Students and performance" description="Review course progress, assessment scores, attendance, and manual unlock overrides." />
     {admin && <Data query={users}>{accounts => <FullCourseAssignment accounts={accounts} courses={courses} />}</Data>}
-    <Data query={query}>{items => items.length ? <div className="stack">{items.map(item => <EnrollmentProgress key={item.id} item={item} />)}</div> : <Empty>No students are assigned.</Empty>}</Data></>;
+    <Data query={query}>{items => items.length ? <div className="stack">{items.map(item => <EnrollmentProgress key={item.id} item={item} admin={admin} />)}</div> : <Empty>No students are assigned.</Empty>}</Data></>;
 }
 function FullCourseAssignment({ accounts, courses }: { accounts: User[]; courses: Course[] }) {
   const activeCourses = courses.filter(c => !c.archived);
@@ -116,18 +118,34 @@ function FullCourseAssignment({ accounts, courses }: { accounts: User[]; courses
     </form>
   </details>;
 }
-function EnrollmentProgress({ item }: { item: Enrollment }) {
+function EnrollmentProgress({ item, admin }: { item: Enrollment; admin: boolean }) {
   const action = useAction();
   const lessonOverrides = new Set((item.lessonOverrides ?? []).map(o => o.lessonId));
+  let access = 'Student has access to the published course.';
+  if (item.revokedAt) access = 'Enrollment revoked. Reassign this course to restore access.';
+  else if (!item.user.active) access = 'Student account is inactive.';
+  else if (item.course.archived) access = 'Course archived. Restore and publish it to resume access.';
+  else if (item.course.isSystemSeed || item.course.createdById === null) access = 'Course is unavailable to students.';
+  else if (item.course.published === false) {
+    access = item.course.status === 'REVIEW' ? 'Course is in review. Access starts after publication.' : 'Course is a draft. Access starts after publication.';
+  }
   return <details className="card expandable"><summary>{item.user.name} · {item.course.title}</summary>
     <p>{item.user.email} · {item.user.active ? 'Active' : 'Inactive'} · Starts {formatDate(item.startAt)} · {item.faculty?.user.name ?? 'Faculty unassigned'}</p>
+    <p>Assigned {formatDate(item.createdAt)} · {access}</p>
+    {admin && !item.revokedAt && (
+      <button type="button" className="button secondary" disabled={action.pending} onClick={() => {
+        if (window.confirm('Revoke this enrollment? The student will lose course access and keep their progress records.')) {
+          action.run({ path: '/staff/enrollments/' + item.id + '/revoke', method: 'POST' });
+        }
+      }}>Revoke enrollment</button>
+    )}
     <p>{item.completed} lessons completed · Attendance {item.attendance == null ? 'unrecorded' : item.attendance + '%'} · Quiz average {item.average == null ? 'unavailable' : item.average + '% across ' + item.assessments + ' attempts'}</p>
     <div className="stack">{item.weekProgress.map(week => <div className="card" key={week.id}>
       <div className="list-row">
         <div><strong>Week {week.position} · {week.title}</strong><small>{week.completed} / {week.total} lessons · {week.access.locked ? unlockText(week.access) : week.access.overridden ? 'Opened by staff' : 'Available'}</small><Meter value={week.total ? 100 * week.completed / week.total : 0} /></div>
-        {(week.access.locked || week.access.overridden) && <button className="button secondary" disabled={action.pending} onClick={() => action.run({ path: '/staff/enrollments/' + item.id + '/modules/' + week.id + '/access', method: 'PUT', data: { unlocked: !week.access.overridden } })}>{week.access.overridden ? 'Restore release rule' : 'Unlock week'}</button>}
+        {!item.revokedAt && (week.access.locked || week.access.overridden) && <button className="button secondary" disabled={action.pending} onClick={() => action.run({ path: '/staff/enrollments/' + item.id + '/modules/' + week.id + '/access', method: 'PUT', data: { unlocked: !week.access.overridden } })}>{week.access.overridden ? 'Restore release rule' : 'Unlock week'}</button>}
       </div>
-      {week.lessons && week.lessons.length > 0 && (
+      {!item.revokedAt && week.lessons && week.lessons.length > 0 && (
         <div className="actions spaced">
           {week.lessons.map(l => {
             const isOverridden = lessonOverrides.has(l.id);

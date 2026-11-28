@@ -1,7 +1,7 @@
-import { Suspense, lazy, useCallback, useEffect, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
-import { api, onAuthExpired, onSessionRefreshed, resetSessionCache, restoreSession, setToken, type Session, type User } from './api';
+import { api, forgetSessionAccount, installSession, onAuthExpired, onSessionRefreshed, renewSessionIfNeeded, resetSessionCache, restoreSession, setToken, type Session, type User } from './api';
 import { Access, Public, Verification } from './public';
 import { ServerError, SessionLoading } from './ui';
 import './styles.css';
@@ -27,13 +27,6 @@ function saveRoleHint(role?: string | null) {
     else sessionStorage.removeItem(ROLE_HINT_KEY);
   } catch {}
 }
-function inferLoginRole(pathname: string): 'student' | 'faculty' | 'admin' {
-  const hint = readRoleHint();
-  if (hint) return hint;
-  if (/^\/app\/(users|settings|students|studio|courses\/[^/]+\/studio)(\/|$)/.test(pathname)) return 'admin';
-  return 'student';
-}
-
 function ProtectedPortal({
   status,
   user,
@@ -64,12 +57,12 @@ function ProtectedPortal({
   if (status === 'authenticated' && user) {
     return (
       <Suspense fallback={<SessionLoading label="Loading training portal…" />}>
-        <Portal key={user.id} />
+        <Portal key={user.id + ':' + user.roleName} />
       </Suspense>
     );
   }
   if (signedOut) return <Navigate to="/" replace />;
-  const role = inferLoginRole(location.pathname);
+  const role = readRoleHint() ?? 'student';
   const fullPath = location.pathname + location.search + location.hash;
   const expiredQuery = status === 'expired' ? '&reason=expired' : '';
   return <Navigate to={'/login/' + role + '?next=' + encodeURIComponent(fullPath) + expiredQuery} replace />;
@@ -82,6 +75,15 @@ export function App() {
   const [signedOut, setSignedOut] = useState(false);
   const cache = useQueryClient();
   const location = useLocation();
+  const identity = useRef('');
+  const acceptSession = useCallback((session: Session) => {
+    const next = session.user.id + ':' + session.user.roleName;
+    if (identity.current && identity.current !== next) cache.clear();
+    identity.current = next;
+    saveRoleHint(session.user.roleName);
+    setUser(session.user);
+    setStatus('authenticated');
+  }, [cache]);
 
   const runRestore = useCallback((force = false) => {
     setStatus('loading');
@@ -91,9 +93,7 @@ export function App() {
       .then(({ session, expired }) => {
         if (!active) return;
         if (session) {
-          saveRoleHint(session.user.roleName);
-          setUser(session.user);
-          setStatus('authenticated');
+          acceptSession(session);
         } else {
           const hadRoleHint = Boolean(readRoleHint());
           setUser(null);
@@ -106,42 +106,58 @@ export function App() {
         setStatus('error');
       });
     return () => { active = false; };
-  }, []);
+  }, [acceptSession]);
 
   useEffect(() => runRestore(false), [runRestore]);
 
   useEffect(() => {
     const offExpired = onAuthExpired(() => {
+      cache.clear();
+      identity.current = '';
       setUser(null);
       setStatus('expired');
     });
-    const offRefreshed = onSessionRefreshed(session => {
-      saveRoleHint(session.user.roleName);
-      setUser(session.user);
-      setStatus('authenticated');
-    });
+    const offRefreshed = onSessionRefreshed(acceptSession);
     return () => {
       offExpired();
       offRefreshed();
     };
-  }, []);
+  }, [acceptSession, cache]);
+
+  useEffect(() => {
+    if (status !== 'authenticated') return;
+    const renew = () => {
+      if (document.hidden || !navigator.onLine) return;
+      void renewSessionIfNeeded().catch(() => {
+        // Keep the current session during an outage. The next tick or protected request can retry.
+      });
+    };
+    const timer = window.setInterval(renew, 30_000);
+    document.addEventListener('visibilitychange', renew);
+    window.addEventListener('online', renew);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', renew);
+      window.removeEventListener('online', renew);
+    };
+  }, [status]);
 
   useEffect(() => { window.scrollTo(0, 0); }, [location.pathname]);
 
   const enter = (session: Session) => {
     cache.clear();
-    setToken(session.accessToken);
+    installSession(session);
     resetSessionCache(session);
-    saveRoleHint(session.user.roleName);
     setSignedOut(false);
     setAuthError('');
-    setUser(session.user);
-    setStatus('authenticated');
+    acceptSession(session);
   };
   const exit = async () => {
     await api('/auth/logout', { method: 'POST' });
     cache.clear();
     setToken('');
+    forgetSessionAccount();
+    identity.current = '';
     resetSessionCache(null);
     saveRoleHint(null);
     setSignedOut(true);

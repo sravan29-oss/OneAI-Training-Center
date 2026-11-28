@@ -49,7 +49,7 @@ export function releaseStates(
 export async function studentCourses(studentId: string, courseId?: string, client: Prisma.TransactionClient = db) {
   const own = { studentId };
   const records = await client.enrollment.findMany({
-    where: { studentId, courseId, course: { published: true, archived: false, isSystemSeed: false, createdById: { not: null } } },
+    where: { studentId, courseId, revokedAt: null, course: { published: true, archived: false, isSystemSeed: false, createdById: { not: null } } },
     orderBy: { createdAt: 'asc' },
     include: {
       faculty: { select: { user: { select: { name: true } } } },
@@ -106,7 +106,7 @@ export async function studentCourses(studentId: string, courseId?: string, clien
   }
   const approvedLessonIds = new Set(gradedSubmissions.map(s => s.assignment.lessonId));
 
-  return records.map(({ course, startAt, createdAt, faculty, moduleOverrides, lessonOverrides }) => {
+  return records.map(({ id, course: { thumbnailFileKey: _storageKey, ...course }, startAt, createdAt, faculty, moduleOverrides, lessonOverrides }) => {
     const start = startAt ?? createdAt;
     const states = releaseStates(course.releaseMode, start, course.modules, moduleOverrides.map(item => item.moduleId));
     const lessonForced = new Set(lessonOverrides.map(item => item.lessonId));
@@ -115,7 +115,7 @@ export async function studentCourses(studentId: string, courseId?: string, clien
 
     return {
       ...course,
-      enrollment: { startAt: start, enrolledAt: createdAt, facultyName: faculty?.user.name ?? null },
+      enrollment: { id, status: 'ACTIVE' as const, startAt: start, enrolledAt: createdAt, facultyName: faculty?.user.name ?? null },
       modules: course.modules.map((module, index) => ({
         ...module,
         access: states[index],

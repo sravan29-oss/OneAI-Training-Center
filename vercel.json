@@ -1,1 +1,14 @@
-{"buildCommand":"npm run build:web","outputDirectory":"dist-web","rewrites":[{"source":"/((?!api|_next|assets|.*\\.).*)","destination":"/index.html"}]}
+{
+  "buildCommand": "VITE_SAME_ORIGIN_AUTH=1 npm run build:web",
+  "outputDirectory": "dist-web",
+  "rewrites": [
+    {
+      "source": "/api/auth/:path*",
+      "destination": "https://oneai-training-center.onrender.com/api/auth/:path*"
+    },
+    {
+      "source": "/((?!api|_next|assets|.*\\.).*)",
+      "destination": "/index.html"
+    }
+  ]
+}

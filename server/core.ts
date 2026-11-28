@@ -63,14 +63,14 @@ export function cookieOptions(req?: Request): CookieOptions {
 }
 const hash = (token: string) => createHash('sha256').update(token).digest('hex');
 
-export function tokenResponse(res: Response, user: Identity, token: string, status = 200, req?: Request) {
-  res.cookie('one_refresh', token, { ...cookieOptions(req), maxAge: days });
-  const accessToken = jwt.sign({ sub: user.id }, config.JWT_SECRET, { expiresIn: '15m', issuer: 'one-ai', audience: 'one-ai-web' });
+export function tokenResponse(res: Response, user: Identity, token: string, status = 200, req?: Request, expiresAt?: Date) {
+  res.cookie('one_refresh', token, { ...cookieOptions(req), maxAge: expiresAt ? Math.max(0, expiresAt.getTime() - Date.now()) : days });
+  const accessToken = jwt.sign({ sub: user.id }, config.JWT_SECRET, { expiresIn: '15m', issuer: 'one-ai', audience: 'one-ai-web', jwtid: randomBytes(16).toString('hex') });
   res.status(status).json({ user: { id: user.id, name: user.name, email: user.email, roleName: user.roleName }, accessToken });
 }
-export function newSession(userId: string) {
+export function newSession(userId: string, expiresAt = new Date(Date.now() + days)) {
   const token = randomBytes(48).toString('base64url');
-  return { token, data: { userId, tokenHash: hash(token), expiresAt: new Date(Date.now() + days) } };
+  return { token, data: { userId, tokenHash: hash(token), expiresAt } };
 }
 async function verifyToken(req: Request) {
   const value = req.headers.authorization?.match(/^Bearer (\S+)$/)?.[1];
@@ -100,10 +100,10 @@ export const audit = (tx: Prisma.TransactionClient, user: Identity, action: stri
 export function courseScope(user: Identity): Prisma.CourseWhereInput {
   if (user.roleName === 'ADMIN') return { isSystemSeed: false };
   if (user.roleName === 'FACULTY') return { faculty: { some: { facultyId: user.id } }, isSystemSeed: false, archived: false };
-  return { enrollments: { some: { studentId: user.id } }, published: true, archived: false, isSystemSeed: false, createdById: { not: null } };
+  return { enrollments: { some: { studentId: user.id, revokedAt: null } }, published: true, archived: false, isSystemSeed: false, createdById: { not: null } };
 }
 export function studentScope(user: Identity): Prisma.EnrollmentWhereInput {
-  return user.roleName === 'FACULTY' ? { facultyId: user.id, course: courseScope(user) } : {};
+  return user.roleName === 'FACULTY' ? { revokedAt: null, facultyId: user.id, course: courseScope(user) } : { revokedAt: null };
 }
 export async function canReview(user: Identity, studentId: string, courseId: string) {
   if (user.roleName === 'FACULTY') {

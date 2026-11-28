@@ -175,6 +175,7 @@ model Enrollment {
   studentId String
   facultyId String?
   startAt DateTime?
+  revokedAt DateTime?
   course Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
   student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
   faculty Faculty? @relation(fields: [facultyId], references: [id], onDelete: SetNull)

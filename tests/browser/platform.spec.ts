@@ -734,6 +734,16 @@ test('portal browser refresh, session restoration, deep links, role boundaries, 
     await expect(page.getByText('Refresh Student · ' + course.title)).toBeVisible();
     await page.unroute('**/api/auth/refresh?restore=1');
 
+    await page.route('**/api/auth/me', route => route.fulfill({
+      status: 503, json: { error: 'Temporary profile outage' },
+    }));
+    await page.reload();
+    await expect(page.getByRole('heading', { name: 'Unable to restore session' })).toBeVisible();
+    await expect(page).toHaveURL(/\/app\/students$/);
+    await page.unroute('**/api/auth/me');
+    await page.getByRole('button', { name: 'Retry' }).click();
+    await expect(page.getByText('Refresh Student · ' + course.title)).toBeVisible();
+
     await page.goto('/app/users');
     await expect(page.getByRole('heading', { name: 'Access denied' })).toBeVisible();
     await page.getByRole('button', { name: 'Sign out' }).click();
@@ -748,19 +758,31 @@ test('portal browser refresh, session restoration, deep links, role boundaries, 
     await expect(page.getByRole('heading', { name: 'Welcome, Refresh' })).toBeVisible();
 
     let refreshCalls = 0;
-    await page.route('**/api/auth/refresh?restore=1', async route => {
+    await page.route('**/api/auth/refresh?restore=1', route => {
       refreshCalls++;
-      if (refreshCalls === 1) {
-        const response = await route.fetch();
-        const session = await response.json();
-        return route.fulfill({ response, json: { ...session, accessToken: 'invalid-test-access-token' } });
-      }
+      return route.continue();
+    });
+    const protectedEndpoints = /\/api\/learning\/(courses|notifications)$/;
+    let firstToken: string | undefined;
+    await page.route(protectedEndpoints, async route => {
+      const authorization = await route.request().headerValue('authorization') ?? '';
+      firstToken ??= authorization;
+      if (authorization === firstToken) return route.fulfill({ status: 401, json: { error: 'Your session has expired' } });
       return route.continue();
     });
     await page.reload();
     await expect(page.getByRole('heading', { name: 'Welcome, Refresh' })).toBeVisible();
     expect(refreshCalls).toBe(2); // One bootstrap request and one recovery for both 401s.
+    await page.unroute(protectedEndpoints);
     await page.unroute('**/api/auth/refresh?restore=1');
+
+    // Bring the browser clock close to the token's real expiry and trigger the online check.
+    await page.clock.setFixedTime(new Date(Date.now() + 14 * 60_000));
+    const renewed = page.waitForResponse(result => result.url().endsWith('/api/auth/refresh?restore=1'));
+    await page.evaluate(() => window.dispatchEvent(new Event('online')));
+    expect((await renewed).status()).toBe(200);
+    await expect(page.getByRole('heading', { name: 'Welcome, Refresh' })).toBeVisible();
+    await page.clock.setFixedTime(new Date());
 
     const secondTab = await context.newPage();
     try {
@@ -817,6 +839,28 @@ test('portal browser refresh, session restoration, deep links, role boundaries, 
     await expect(page.getByRole('heading', { name: 'Resource not found' })).toBeVisible();
     await page.goto('/app/unknown-student-path-xyz');
     await expect(page.getByRole('heading', { name: 'Page not found' })).toBeVisible();
+
+    // Switching accounts in another tab must not silently turn this student tab into an admin portal.
+    const adminTab = await context.newPage();
+    try {
+      await adminTab.goto('/login/admin');
+      await adminTab.getByLabel('Email address').fill(adminEmail);
+      await adminTab.getByLabel('Password', { exact: true }).fill(password);
+      await adminTab.getByRole('button', { name: 'Sign in' }).click();
+      await expect(adminTab.getByRole('heading', { name: 'Platform overview' })).toBeVisible();
+      const deepLink = '/app/assessments?view=all#results';
+      await page.goto(deepLink);
+      await expect(page.getByRole('heading', { name: 'Student sign in' })).toBeVisible();
+      expect(new URL(page.url()).searchParams.get('next')).toBe(deepLink);
+      await expect(page.getByRole('link', { name: 'Admin login' })).toHaveAttribute('href', /next=/);
+      await page.getByLabel('Email address').fill(studentEmail);
+      await page.getByLabel('Password', { exact: true }).fill(password);
+      await page.getByRole('button', { name: 'Sign in' }).click();
+      await expect(page).toHaveURL(/\/app\/assessments\?view=all#results$/);
+      await expect(page.getByRole('heading', { name: 'Assessments' })).toBeVisible();
+    } finally {
+      await adminTab.close();
+    }
   } finally {
     const users = await db.user.findMany({ where: { email: { startsWith: prefix } }, select: { id: true } });
     await db.auditLog.deleteMany({ where: { actorId: { in: users.map(u => u.id) } } });

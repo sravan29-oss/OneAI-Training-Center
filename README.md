@@ -63,3 +63,23 @@ npm.cmd run test:browser
 ```
 
 `npm start` runs the compiled API (`dist/server/index.js`). The client build is in `dist-web`. See [REST API reference](docs/api.md).
+
+## Existing Vercel and Render deployment
+
+Deploy the same Git commit to both services. Render applies Prisma migrations before starting the API. On the existing Free Render Web Service, use build command `npm ci --include=dev && npm run build:api && npm run db:migrate && npm run db:seed`, start command `npm start`, and health path `/api/health`. The existing Supabase database does not need to be recreated. These steps use the existing dashboard service and Supabase instance.
+
+| Render variable | Value |
+| --- | --- |
+| `DATABASE_URL` | Private Supabase Session pooler URI, port 5432 |
+| `JWT_SECRET` | Existing secret, at least 32 characters. Keep it stable across deploys. |
+| `WEB_ORIGIN` | `https://one-ai-training-center.vercel.app` |
+| `NODE_ENV` | `production` |
+| `TRUST_PROXY` | `1` |
+| `PORT` | `10000` or the Render default |
+| `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Initial administrator only. Seeding does not change existing accounts. |
+| `TEACHING_S3_BUCKET`, `TEACHING_S3_ENDPOINT`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Private object storage for file uploads |
+| `GEMINI_API_KEY`, `GEMINI_MODEL` | Optional tutor settings |
+
+On Vercel set `VITE_API_URL=https://oneai-training-center.onrender.com` with no `/api` suffix. The committed Vercel build command sets `VITE_SAME_ORIGIN_AUTH=1`. If using a dashboard build override, use `VITE_SAME_ORIGIN_AUTH=1 npm run build:web` and output directory `dist-web`. The `/api/auth/*` rewrite in `vercel.json` makes login, profile, refresh and logout use the site origin. Other API requests and uploads continue directly to Render. Users with an existing Render-domain cookie must sign in once after this change to receive a cookie on the Vercel domain.
+
+After deploy, check the Render `/api/health`, the Vercel `/api/auth/refresh?restore=1` POST response, and a portal reload. Access tokens are renewed during use. A fresh sign-in is required when the seven-day refresh session ends. An assigned draft stays private until published. Revoking an enrollment keeps the enrollment and progress records. Assigning it again restores access if the course is published.

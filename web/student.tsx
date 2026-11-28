@@ -49,6 +49,7 @@ export function Student({ courses, user }: { courses: Course[]; user: User }) {
   const [language, setLanguage] = useState<LessonLanguage>(() => localStorage.getItem('one-language') === 'te' ? 'te' : 'en');
   const historyQuery = useData<HistoryEntry[]>('/studio/history', true, 60000);
   const notesQuery = useData<HistoryEntry[]>('/studio/notes');
+  const enrollmentStatus = useData<{ pending: number }>('/learning/enrollment-status', courses.length === 0, 60_000);
   const location = useLocation();
   const nextPath = location.pathname + location.search;
 
@@ -79,7 +80,7 @@ export function Student({ courses, user }: { courses: Course[]; user: User }) {
                   {next
                     ? 'Day ' + next.day + ' · ' + (lastVisited?.lastSection ? 'Resume right where you paused.' : 'Continue with your next lesson.')
                     : !courses.length
-                      ? 'You are not enrolled in any course yet. Contact the training center administrator for enrollment or view available published courses.'
+                      ? 'You don’t have a course available to study yet. Check My courses for enrollment updates.'
                       : 'Open your enrolled course overview to review progress and release rules.'}
                 </p>
                 <div className="actions">
@@ -120,8 +121,10 @@ export function Student({ courses, user }: { courses: Course[]; user: User }) {
             {!courses.length ? (
               <section className="card empty spaced">
                 <BookOpen size={26} />
-                <h3>You are not enrolled in any course yet.</h3>
-                <p>Explore newly published training programs below, enroll where open, or contact the training center administrator.</p>
+                <Data query={enrollmentStatus}>{({ pending }) => pending > 0
+                  ? <><h3>Waiting for course publication</h3><p>{pendingCourseMessage(pending)}</p></>
+                  : <><h3>You are not enrolled in any course yet.</h3><p>Browse published training programs or contact the training center to enroll.</p></>}
+                </Data>
                 <div className="actions spaced">
                   <Link to="/curriculum" className="button secondary">View published courses</Link>
                   <Link to="/contact" className="button secondary">Contact training center</Link>
@@ -218,6 +221,7 @@ export function Student({ courses, user }: { courses: Course[]; user: User }) {
       <Route path="lessons" element={<><Heading title="Daily lessons" description="Browse the full curriculum and open any unlocked lesson in your course." /><LessonList courses={courses} /></>} />
       <Route path="assignments" element={<StudentAssignments />} />
       <Route path="quizzes" element={<StudentQuizzes />} />
+      <Route path="assessments" element={<StudentQuizzes />} />
       <Route path="tutor" element={<StudentTutorPage courses={courses} language={language} setLanguage={val => { localStorage.setItem('one-language', val); setLanguage(val); }} />} />
       <Route path="doubts" element={<><Heading title="Faculty support & discussions" description="Ask instructors questions about any lesson and track replies." /><FacultyDoubtsPage courses={courses} user={user} /></>} />
       <Route
@@ -366,7 +370,14 @@ function AvailableCoursesSection() {
   );
 }
 
+function pendingCourseMessage(pending: number) {
+  return pending === 1
+    ? 'One assigned course is waiting for publication.'
+    : pending + ' assigned courses are waiting for publication.';
+}
+
 function StudentCoursesPage({ courses }: { courses: Course[] }) {
+  const enrollmentStatus = useData<{ pending: number }>('/learning/enrollment-status', true, 60_000);
   return (
     <>
       <Heading title="My courses" description="Open your enrolled courses, weekly roadmap, and study resources." />
@@ -400,11 +411,11 @@ function StudentCoursesPage({ courses }: { courses: Course[] }) {
             );
           })}
         </div>
-      ) : (
-        <Empty>
-          You are not enrolled in any course yet. Browse available courses below or contact the training center.
-        </Empty>
-      )}
+      ) : null}
+      <Data query={enrollmentStatus}>{({ pending }) => pending > 0
+        ? <Empty>{pendingCourseMessage(pending)} You can start learning after publication.</Empty>
+        : courses.length === 0 ? <Empty>You are not enrolled in any course yet. Browse available courses below or contact the training center.</Empty> : null}
+      </Data>
       <AvailableCoursesSection />
     </>
   );
@@ -1166,7 +1177,7 @@ function QuizCard({ quiz }: { quiz: Quiz }) {
     <Status error={error} />
     {active && <form className="form quiz-form" onSubmit={event => { event.preventDefault(); void finish(); }}><strong>{seconds ? Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0') + ' remaining' : 'Time expired. Submit to record your result.'}</strong>{active.quiz.questions.map((question, i) => <fieldset key={question.id} disabled={!seconds}><legend>{i + 1}. {question.text}</legend><QuestionDifficulty level={question.difficulty} />{question.options.map(option => <label key={option.id} className="radio"><input name={question.id} type="radio" checked={answers[question.id] === option.id} onChange={() => setAnswers(value => ({ ...value, [question.id]: option.id }))} />{option.text}</label>)}</fieldset>)}<button className="button primary" disabled={busy}>Submit quiz</button></form>}
     {!!quiz.attempts.filter(item => item.submittedAt).length && <div className="quiz-attempts">{quiz.attempts.filter(item => item.submittedAt).map(item => <button className="button secondary" key={item.id} onClick={() => setReview(item.id)}>Attempt {item.number} · {item.score}% · {item.passed ? 'Passed' : 'Not passed'}</button>)}</div>}
-    {review && <Data query={detail}>{result => <div className="result"><header><h3>Answer review</h3><button className="icon-button" aria-label="Close answer review" onClick={() => setReview('')}><X size={18} /></button></header>{result.quiz.questions.map(question => <div key={question.id}><strong>{question.text}</strong><p>Your answer: {question.options.find(option => option.id === result.answers.find(answer => answer.questionId === question.id)?.optionId)?.text ?? 'Unanswered'}</p><p><strong>Correct answer:</strong> {question.options.find(option => option.correct)?.text}</p><p>{question.explanation}</p></div>)}</div>}</Data>}
+    {review && <Data query={detail}>{result => <div className="result"><header><h3>Answer review</h3><button className="icon-button" aria-label="Close answer review" onClick={() => setReview('')}><X size={18} /></button></header>{result.quiz.questions.map(question => <div key={question.id}><strong>{question.text}</strong><p>Your answer: {question.options.find(option => option.id === result.answers.find(answer => answer.questionId === question.id)?.optionId)?.text ?? 'Unanswered'}</p></div>)}</div>}</Data>}
   </article>;
 }
 function StudentAttendance() {

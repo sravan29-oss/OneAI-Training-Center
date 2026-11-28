@@ -3,7 +3,7 @@ import multer from 'multer';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
 import { actor, audit, config, courseScope, db, ensure, id, label, numeric, roles, route, serializable, studentScope, verifyLogin, type Identity } from './core.js';
-import { accessibleLesson } from './course-access.js';
+import { accessibleLesson, studentCourses } from './course-access.js';
 import { assessSectionReadiness, legacyContentToSections, sectionCategory, sectionsSchema, videoSource, type Section } from '../shared/studio.js';
 import { finishPath, pathState } from './studio-access.js';
 import { inspectFile, localObject, readStoredFile, removeFile, signedObject, storageConfiguredMode, storeFile } from './teaching-storage.js';
@@ -129,7 +129,10 @@ studio.get('/resources/view/:token', route(async (req, res) => {
     where: { id: claims.resource, course: courseScope(user), ...(user.roleName === 'STUDENT' ? { published: true } : {}) },
   });
   ensure(resource?.objectKey, 404, 'Resource file unavailable');
-  if (user.roleName === 'STUDENT') ensure(!claims.download || resource.downloadable, 403, 'Download is disabled for this resource.');
+  if (user.roleName === 'STUDENT') {
+    if (resource.lessonId) await accessibleLesson(user, resource.lessonId);
+    ensure(!claims.download || resource.downloadable, 403, 'Download is disabled for this resource.');
+  }
   const disp = fileDisposition(resource.fileName || resource.title, claims.download);
   const url = await signedObject(resource.objectKey, disp, resource.mime || 'application/octet-stream');
   if (url) {
@@ -196,15 +199,22 @@ studio.get('/courses/:id/resources', route(async (req, res) => {
   const courseId = id.parse(req.params.id);
   const course = await db.course.findFirst({ where: { id: courseId, ...courseScope(user) }, select: { id: true } });
   ensure(course, 404, 'Course unavailable');
+  const unlockedLessons = user.roleName === 'STUDENT'
+    ? (await studentCourses(user.id, courseId)).flatMap(item => item.modules.flatMap(module =>
+      module.lessons.filter(lesson => !lesson.access.locked).map(lesson => lesson.id)))
+    : undefined;
   const rows = await db.courseResource.findMany({
-    where: { courseId, ...(user.roleName === 'STUDENT' ? { published: true } : {}) },
+    where: { courseId, ...(unlockedLessons ? {
+      published: true,
+      OR: [{ lessonId: null }, { lessonId: { in: unlockedLessons } }],
+    } : {}) },
     include: {
       teachingFile: { select: fileMeta },
       lesson: { select: { id: true, day: true, title: true, module: { select: { position: true, title: true } } } },
     },
     orderBy: [{ position: 'asc' }, { createdAt: 'asc' }],
   });
-  res.json(rows);
+  res.json(rows.map(({ objectKey: _storageKey, ...row }) => row));
 }));
 
 studio.post('/courses/:id/resources', staff, route(async (req, res) => {
@@ -363,7 +373,10 @@ studio.get('/resources/:id/link', route(async (req, res) => {
     include: { teachingFile: true },
   });
   ensure(resource, 404, 'Resource unavailable');
-  if (user.roleName === 'STUDENT') ensure(!download || resource.downloadable, 403, 'Download is disabled for this resource.');
+  if (user.roleName === 'STUDENT') {
+    if (resource.lessonId) await accessibleLesson(user, resource.lessonId);
+    ensure(!download || resource.downloadable, 403, 'Download is disabled for this resource.');
+  }
 
   if (resource.teachingFile) {
     const file = await allowedFile(user, resource.teachingFile.id, download);
@@ -1142,7 +1155,7 @@ studio.get('/summary', staff, route(async (_req, res) => {
   const [courses, modules, enrollments, courseResources] = await Promise.all([
     db.course.count({ where: scope }),
     db.courseModule.count({ where: { course: scope } }),
-    db.enrollment.findMany({ where: { course: scope }, select: { studentId: true }, distinct: ['studentId'] }),
+    db.enrollment.findMany({ where: { course: scope, revokedAt: null }, select: { studentId: true }, distinct: ['studentId'] }),
     db.courseResource.findMany({ where: { course: scope }, select: { id: true, kind: true, mime: true, teachingFileId: true } }),
   ]);
 

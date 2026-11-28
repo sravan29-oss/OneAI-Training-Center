@@ -20,10 +20,11 @@ export async function assignCourse(actor: Identity, input: z.infer<typeof assign
     const known = new Set(previous.map(item => item.studentId));
     const added = studentIds.filter(studentId => !known.has(studentId));
     const changed = previous.filter(item =>
-      (facultyId !== undefined && item.facultyId !== facultyId)
+      item.revokedAt !== null
+      || (facultyId !== undefined && item.facultyId !== facultyId)
       || (startAt !== undefined && item.startAt?.getTime() !== startAt.getTime()));
     if (added.length) await tx.enrollment.createMany({ data: added.map(studentId => ({ courseId, studentId, facultyId, startAt })), skipDuplicates: true });
-    if (changed.length) await tx.enrollment.updateMany({ where: { id: { in: changed.map(item => item.id) } }, data: { facultyId, startAt } });
+    if (changed.length) await tx.enrollment.updateMany({ where: { id: { in: changed.map(item => item.id) } }, data: { facultyId, startAt, revokedAt: null } });
     const enrollments = await tx.enrollment.findMany({ where });
     const affected = new Set([...added, ...changed.map(item => item.studentId)]);
     if (affected.size) await tx.auditLog.createMany({ data: enrollments.filter(item => affected.has(item.studentId)).map(item => ({

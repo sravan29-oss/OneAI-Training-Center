@@ -80,7 +80,7 @@ export function Public() {
 }
 const roles = ['student', 'faculty', 'admin'];
 function safeNextPath(raw: string | null) {
-  return raw && raw.startsWith('/app') && !raw.startsWith('//') ? raw : '/app';
+  return raw && /^\/app(?:\/|\?|#|$)/.test(raw) && !/[\\\u0000-\u001f]/.test(raw) ? raw : '/app';
 }
 export function Access({ register = false }: { register?: boolean }) {
   const role = useParams().role ?? 'student';
@@ -113,7 +113,7 @@ export function Access({ register = false }: { register?: boolean }) {
       <PasswordField key={register ? 'register' : role} newAccount={register} exactLength={register ? 8 : undefined} hint={register ? 'Use exactly 8 characters. Any characters are allowed.' : undefined} />
       <Status error={error} /><button className="button primary" disabled={pending || loading}>{pending ? 'Please wait…' : register ? 'Create account' : 'Sign in'}</button>
     </form>
-    <div className="actions auth-links">{register ? <Link to="/login/student">Already enrolled? Sign in</Link> : <>{role === 'student' && <Link to="/register">Create student account</Link>}{roles.filter(value => value !== role).map(value => <Link key={value} to={'/login/' + value}>{value[0].toUpperCase() + value.slice(1)} login</Link>)}</>}</div>
+    <div className="actions auth-links">{register ? <Link to="/login/student">Already enrolled? Sign in</Link> : <>{role === 'student' && <Link to="/register">Create student account</Link>}{roles.filter(value => value !== role).map(value => <Link key={value} to={{ pathname: '/login/' + value, search: location.search }}>{value[0].toUpperCase() + value.slice(1)} login</Link>)}</>}</div>
   </div></div><div className="auth-aside"><HeroPreview /></div></div>;
 }
 export function Verification() {
