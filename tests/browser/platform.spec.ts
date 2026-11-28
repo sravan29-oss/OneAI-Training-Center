@@ -259,7 +259,7 @@ test('administrators and faculty reach their scoped portal pages', async ({ page
     await page.getByLabel(/Browser Enrollment One/).check();
     await page.getByLabel(/Browser Enrollment Two/).check();
     await page.getByRole('button', { name: 'Assign Full Course' }).click();
-    await expect(page.getByText('Saved.', { exact: true })).toBeVisible();
+    await expect(page.getByText('Course assigned.', { exact: true })).toBeVisible();
     await page.getByRole('button', { name: 'Sign out' }).click();
     await expect(page.getByRole('heading', { name: /build your future with/i })).toBeVisible();
 

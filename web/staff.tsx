@@ -103,13 +103,16 @@ function FullCourseAssignment({ accounts, courses }: { accounts: User[]; courses
       const data = formValues(event);
       action.run({ path: '/staff/enrollments/bulk', method: 'POST', data: { courseId: course?.id ?? courseId, studentIds: selected, facultyId: text(data, 'facultyId') || null, startAt: new Date(text(data, 'startAt') + 'T00:00:00').toISOString() } });
     }}>
-      <label>Course<select value={course?.id ?? courseId} onChange={event => setCourseId(event.target.value)} required><option value="">Select a course</option>{activeCourses.map(item => <option key={item.id} value={item.id}>{item.title}{!item.published ? ' (Draft)' : ''}</option>)}</select></label>
+      <label>Course<select value={course?.id ?? courseId} disabled={action.pending} onChange={event => { setCourseId(event.target.value); action.reset(); }} required><option value="">Select a course</option>{activeCourses.map(item => <option key={item.id} value={item.id}>{item.title}{item.published ? '' : item.status === 'REVIEW' ? ' (In review)' : ' (Draft)'}</option>)}</select></label>
       {course && <p className="muted">{course.modules.length} modules · {lessons.length} lessons · {lessons.reduce((sum, lesson) => sum + (lesson._count?.assignments ?? 0), 0)} assignments · {lessons.reduce((sum, lesson) => sum + (lesson._count?.quizzes ?? 0), 0)} quizzes per student</p>}
+      {course && !course.published && (
+        <p>Students will see this course after it is published. You can save the enrollment now. <Link to={'/app/courses/' + course.id}>Open course builder</Link></p>
+      )}
       <label>Assigned faculty<select name="facultyId"><option value="">Unassigned</option>{accounts.filter(item => item.roleName === 'FACULTY' && item.active).map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
       <label>Course start date<input type="date" name="startAt" required defaultValue={localDate(new Date().toISOString()).slice(0, 10)} /></label>
       <fieldset className="enrollment-picker"><legend>Students · {selected.length} selected</legend>{students.length ? students.map(item => <label className="radio" key={item.id}><input type="checkbox" checked={selected.includes(item.id)} disabled={selected.length >= 100 && !selected.includes(item.id)} onChange={event => setSelected(current => event.target.checked ? [...current, item.id] : current.filter(value => value !== item.id))} />{item.name} · {item.email}</label>) : <small>Students appear here after they register.</small>}</fieldset>
       <button className="button primary" disabled={!course || !selected.length || action.pending}>Assign Full Course</button>
-      <Feedback action={action} />
+      <Status error={action.error} message={action.message && (course?.published ? 'Course assigned.' : 'Enrollment saved. Student access starts when you publish the course.')} />
     </form>
   </details>;
 }
