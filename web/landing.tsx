@@ -27,6 +27,16 @@ import { HomeIntro } from './home-intro';
 import { Data, Empty } from './ui';
 
 const NeuralScene = lazy(() => import('./neural-scene'));
+const heroAssistants = [
+  { name: 'ChatGPT', image: '/ai-agents/chatgpt.svg', subtitle: 'OpenAI' },
+  { name: 'Claude', image: '/ai-agents/claude.svg', subtitle: 'Anthropic' },
+  { name: 'Gemini', image: '/ai-agents/gemini.svg', subtitle: 'Google' },
+  { name: 'Grok', image: '/ai-agents/grok.svg', subtitle: 'xAI' },
+  { name: 'Perplexity', image: '/ai-agents/perplexity.svg', subtitle: 'Search AI' },
+  { name: 'Copilot', image: '/ai-agents/copilot.svg', subtitle: 'Microsoft' },
+  { name: 'DeepSeek', image: '/ai-agents/deepseek.svg', subtitle: 'Reasoning' },
+  { name: 'Cursor', image: '/ai-agents/cursor.svg', subtitle: 'AI Code' },
+];
 export function GlassCard({
   children,
   className = '',
@@ -84,8 +94,8 @@ function IntelligenceVisual() {
   return (
     <div
       className="intelligence-visual"
-      role="img"
-      aria-label="Interactive three-dimensional AI neural network"
+      role="group"
+      aria-label="AI assistants around a neural network"
     >
       <div className="scene-glow" />
       {enabled && !unavailable ? (
@@ -95,6 +105,21 @@ function IntelligenceVisual() {
       ) : (
         <NeuralFallback />
       )}
+      <ul className="hero-assistants" aria-label="AI assistants">
+        {heroAssistants.map(({ name, image }) => (
+          <li key={name} className="hero-agent-pill">
+            <img
+              src={image}
+              alt=""
+              width={26}
+              height={26}
+              loading="eager"
+              decoding="async"
+            />
+            <span>{name}</span>
+          </li>
+        ))}
+      </ul>
       <GlassCard className="floating-learning">
         <span className="floating-icon">
           <Languages size={19} />
