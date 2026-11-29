@@ -142,7 +142,11 @@ test('a student registers without auto-enrollment, sees empty state, then studie
     createdCourseId = course.id;
     await db.enrollment.create({ data: { courseId: course.id, studentId: studentUser.id } });
 
+    await page.setViewportSize({ width: 390, height: 844 });
     await page.reload();
+    await expect(page.getByRole('heading', { name: 'Upcoming activities' })).toBeVisible();
+    await expect(page.getByRole('link', { name: /^Day 1 · Introduction to Artificial Intelligence Day 1$/ })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Ask AI Tutor' })).toHaveCount(1);
     await page.getByRole('link', { name: 'Continue learning' }).click();
     await expect(page.getByRole('heading', { name: 'Introduction to Artificial Intelligence' })).toBeVisible();
     await page.getByRole('button', { name: 'తెలుగు' }).click();
@@ -158,8 +162,45 @@ test('a student registers without auto-enrollment, sees empty state, then studie
     await expect(page.getByRole('region', { name: 'Lesson completion' })).toBeVisible();
     await page.getByRole('button', { name: 'Next lesson' }).click();
     await expect(page.getByRole('heading', { name: 'History and Evolution of AI' })).toBeVisible();
+    await page.getByRole('button', { name: 'Open navigation', exact: true }).click();
     await page.getByRole('link', { name: 'Learning history' }).click();
     await expect(page.getByRole('link', { name: /^Day 1 · Introduction to Artificial Intelligence/i })).toBeVisible();
+
+    const day1 = course.modules[0].lessons.find(lesson => lesson.day === 1)!;
+    const day2 = course.modules[0].lessons.find(lesson => lesson.day === 2)!;
+    const firstVisit = { studentId: studentUser.id, lessonId: day1.id };
+    const secondVisit = { studentId: studentUser.id, lessonId: day2.id };
+    const now = Date.now();
+    await db.learningWorkspace.update({
+      where: { studentId_lessonId: firstVisit },
+      data: { visitedAt: new Date(now), lastSection: 'theory' },
+    });
+    await db.learningWorkspace.upsert({
+      where: { studentId_lessonId: secondVisit },
+      create: { ...secondVisit, visitedAt: new Date(now - 60_000), lastSection: 'practice' },
+      update: { visitedAt: new Date(now - 60_000), lastSection: 'practice' },
+    });
+
+    await page.goto('/app');
+    const resume = page.getByRole('link', { name: 'Continue learning' });
+    await expect(resume).toHaveAttribute('href', '/app/lessons/' + day2.id + '?section=practice');
+    await expect(page.getByRole('progressbar', { name: 'Overall lesson completion' })).toHaveAttribute('value', '1');
+
+    const prerequisite = await db.lessonPrerequisite.create({
+      data: { lessonId: day2.id, prerequisiteLessonId: day1.id, minQuizScore: 70 },
+    });
+    await page.reload();
+    await expect(page.getByRole('heading', { name: 'Your next lessons are locked' })).toBeVisible();
+    await expect(resume).toHaveCount(0);
+
+    await db.lessonPrerequisite.delete({ where: { id: prerequisite.id } });
+    await db.lessonProgress.create({ data: secondVisit });
+    await page.reload();
+    await expect(page.getByRole('heading', { name: 'All lessons completed' })).toBeVisible();
+    await expect(page.getByRole('progressbar', { name: 'Overall lesson completion' })).toHaveAttribute('value', '2');
+    await expect(resume).toHaveCount(0);
+
+    await page.setViewportSize({ width: 1280, height: 800 });
     await page.getByRole('button', { name: 'Sign out' }).click();
     await expect(page.getByRole('heading', { name: /build your future with/i })).toBeVisible();
   } finally {

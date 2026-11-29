@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react';
-import { Award, Bookmark, BookOpen, Bot, Check, ClipboardCheck, Download, HelpCircle, Lock, Maximize, Minimize, NotebookPen, Play, Sparkles, X } from 'lucide-react';
+import { Award, Bookmark, BookOpen, Bot, Check, ClipboardCheck, Download, HelpCircle, Lock, Maximize, Minimize, NotebookPen, Play, X } from 'lucide-react';
 import { Link, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
 import { isReadingFile, isReadingSection, sectionCategory, sectionDisplayTitle } from '../shared/studio';
@@ -46,6 +46,7 @@ const flatten = (courses: Course[]) => courses.flatMap(course => course.modules.
 
 export function Student({ courses, user }: { courses: Course[]; user: User }) {
   const [tutorOpen, setTutorOpen] = useState(false);
+  const tutorId = useId();
   const [language, setLanguage] = useState<LessonLanguage>(() => localStorage.getItem('one-language') === 'te' ? 'te' : 'en');
   const historyQuery = useData<HistoryEntry[]>('/studio/history', true, 60000);
   const notesQuery = useData<HistoryEntry[]>('/studio/notes');
@@ -55,9 +56,9 @@ export function Student({ courses, user }: { courses: Course[]; user: User }) {
 
   const lessons = flatten(courses);
   const complete = lessons.filter(lesson => lesson.progress?.length);
-  const lastVisited = (historyQuery.data ?? []).find(h => lessons.some(l => l.id === h.lessonId && !l.access?.locked));
-  const next = (lastVisited ? lessons.find(l => l.id === lastVisited.lessonId) : undefined)
-    ?? lessons.find(lesson => !lesson.progress?.length && !lesson.access?.locked);
+  const available = lessons.filter(lesson => !lesson.progress?.length && !lesson.access?.locked);
+  const lastVisited = historyQuery.data?.find(item => available.some(lesson => lesson.id === item.lessonId));
+  const next = available.find(lesson => lesson.id === lastVisited?.lessonId) ?? available[0];
   const percent = lessons.length ? Math.round(100 * complete.length / lessons.length) : 0;
 
   return (
@@ -66,22 +67,20 @@ export function Student({ courses, user }: { courses: Course[]; user: User }) {
         index
         element={
           <>
-            <Heading title={'Welcome, ' + user.name.split(' ')[0]} description="Pick up where you left off in your structured AI training roadmap.">
-              <button type="button" className="button secondary" onClick={() => setTutorOpen(o => !o)}>
-                <Bot size={17} /> {tutorOpen ? 'Hide AI Tutor' : 'Open AI Tutor'}
-              </button>
-            </Heading>
+            <Heading title={'Welcome, ' + user.name.split(' ')[0]} />
 
             <section className="dashboard-hero">
               <div>
-                <span>{lastVisited ? 'RESUME YOUR LEARNING POSITION' : 'YOUR LEARNING PLAN'}</span>
-                <h2>{next?.title ?? (!courses.length ? 'No active enrollment' : !lessons.length ? 'Lessons coming soon' : complete.length === lessons.length ? 'All lessons completed' : 'Your next week is locked')}</h2>
+                {next && <span>Day {next.day}</span>}
+                <h2>{next?.title ?? (!courses.length ? 'No active enrollment' : !lessons.length ? 'Lessons coming soon' : complete.length === lessons.length ? 'All lessons completed' : 'Your next lessons are locked')}</h2>
                 <p>
                   {next
-                    ? 'Day ' + next.day + ' · ' + (lastVisited?.lastSection ? 'Resume right where you paused.' : 'Continue with your next lesson.')
+                    ? (lastVisited?.lastSection ? 'Resume right where you paused.' : 'Continue with your next lesson.')
                     : !courses.length
                       ? 'You don’t have a course available to study yet. Check My courses for enrollment updates.'
-                      : 'Open your enrolled course overview to review progress and release rules.'}
+                      : complete.length === lessons.length && lessons.length > 0
+                        ? 'Review your courses and any remaining assignments or assessments.'
+                        : 'Open your enrolled courses for lesson availability and release rules.'}
                 </p>
                 <div className="actions">
                   {next ? (
@@ -96,16 +95,20 @@ export function Student({ courses, user }: { courses: Course[]; user: User }) {
                   ) : (
                     <Link to="/app/courses" className="button primary">View enrolled courses</Link>
                   )}
-                  <button type="button" className="button secondary" onClick={() => setTutorOpen(true)}>
-                    <Sparkles size={16} /> Ask AI Tutor
+                  <button type="button" className="button secondary" aria-expanded={tutorOpen} aria-controls={tutorId} onClick={() => setTutorOpen(open => !open)}>
+                    <Bot size={16} aria-hidden="true" /> {tutorOpen ? 'Hide AI Tutor' : 'Ask AI Tutor'}
                   </button>
                 </div>
               </div>
-              <div className="dashboard-ring"><strong>{percent}%</strong><span>complete</span></div>
+              {lessons.length > 0 && <div className="dashboard-progress">
+                <strong>{percent}% complete</strong>
+                <progress className="meter" aria-label="Overall lesson completion" value={complete.length} max={lessons.length} />
+                <small>{complete.length} of {lessons.length} lessons completed</small>
+              </div>}
             </section>
 
-            {tutorOpen && (
-              <div className="spaced">
+            <div id={tutorId} hidden={!tutorOpen}>
+              {tutorOpen && <div className="spaced">
                 <AiTutorPanel
                   courses={courses}
                   language={language}
@@ -115,8 +118,8 @@ export function Student({ courses, user }: { courses: Course[]; user: User }) {
                   }}
                   onClose={() => setTutorOpen(false)}
                 />
-              </div>
-            )}
+              </div>}
+            </div>
 
             {!courses.length ? (
               <section className="card empty spaced">
@@ -133,6 +136,7 @@ export function Student({ courses, user }: { courses: Course[]; user: User }) {
               </section>
             ) : (
               <>
+                <UpcomingActivities />
                 <div className="stack spaced">
                   {courses.map(course => {
                     const courseLessons = flatten([course]);
@@ -210,7 +214,6 @@ export function Student({ courses, user }: { courses: Course[]; user: User }) {
                     );
                   }))}
                 </div>
-                <UpcomingActivities />
               </>
             )}
             <AvailableCoursesSection />

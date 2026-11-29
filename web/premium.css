@@ -1986,6 +1986,20 @@ input[type='radio'] {
   background: radial-gradient(ellipse at 100% 0, #d7f3fa, transparent 58%), var(--tint);
   border-radius: var(--radius);
 }
+.dashboard-progress {
+  display: grid;
+  gap: .45rem;
+  flex: 0 0 clamp(150px, 25%, 240px);
+  padding: 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--panel);
+}
+.dashboard-progress strong { font-variant-numeric: tabular-nums; }
+@media (max-width: 600px) {
+  .student-portal .dashboard-hero { flex-direction: column; align-items: stretch; }
+  .dashboard-progress { flex-basis: auto; }
+}
 .empty {
   display: grid;
   justify-items: center;
