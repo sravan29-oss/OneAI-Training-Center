@@ -11,6 +11,8 @@ import {
   type User,
 } from './api';
 import { RichRenderer } from './rich-renderer';
+import { useTutorSpeech } from './tutor-speech';
+import { TutorVoiceReply } from './tutor-voice-player';
 import { Data, Empty, Status } from './ui';
 
 export type LessonContext = {
@@ -56,7 +58,7 @@ export function AiTutorPanel({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [copied, setCopied] = useState('');
-  const [pendingReply, setPendingReply] = useState<{ question: string; answer?: string } | null>(null);
+  const [pendingReply, setPendingReply] = useState<{ question: string; language: 'en' | 'te'; answer?: string } | null>(null);
 
   useEffect(() => {
     if (currentLesson) {
@@ -92,14 +94,16 @@ export function AiTutorPanel({
   const threadsQuery = useData<TutorThreadItem[]>(threadsPath, Boolean(resolvedLesson || activeCourse));
   const threads = threadsQuery.data ?? [];
   const activeThread = threadId === '__new__' ? null : threads.find(t => t.id === threadId) ?? threads[0] ?? null;
+  const speech = useTutorSpeech(threadsPath + '|' + (activeThread?.id ?? threadId));
   const canAsk = Boolean(resolvedLesson || activeCourse);
 
   const ask = async (promptText?: string) => {
     const text = (promptText ?? question).trim();
     if (busy || !canAsk || text.length < 2) return;
+    speech.stop();
     setBusy(true);
     setError('');
-    setPendingReply({ question: text });
+    setPendingReply({ question: text, language });
     if (!promptText) setQuestion('');
 
     try {
@@ -117,7 +121,7 @@ export function AiTutorPanel({
         setThreadId(resp.threadId);
         setPendingReply(null);
       } else {
-        setPendingReply({ question: text, answer: resp.answer });
+        setPendingReply({ question: text, answer: resp.answer, language });
       }
       await cache.invalidateQueries({ queryKey: [threadsPath] });
     } catch (err) {
@@ -175,6 +179,11 @@ export function AiTutorPanel({
           )}
         </div>
       </div>
+
+      {speech.supported && <details className="tutor-voice-settings">
+        <summary>Voice settings</summary>
+        <label><input type="checkbox" checked={speech.preferences.enabled} onChange={event => speech.enable(event.target.checked)} /> Enable voice explanations</label>
+      </details>}
 
       {currentLesson ? (
         <div className="tutor-context-chip">
@@ -318,7 +327,9 @@ export function AiTutorPanel({
                   {msg.provider && msg.role === 'assistant' && <small>{msg.provider}</small>}
                   {msg.role === 'assistant' && <button type="button" className="icon-button copy-response" aria-label="Copy response" title={copied === msg.id ? 'Response copied' : 'Copy response'} onClick={() => void navigator.clipboard.writeText(msg.text).then(() => setCopied(msg.id)).catch(() => setError('Select the response text to copy it.'))}>{copied === msg.id ? <CheckCircle2 size={15} /> : <Copy size={15} />}</button>}
                 </div>
-                <RichRenderer content={msg.text} language={(msg.language === 'te' ? 'te' : language)} />
+                {msg.role === 'assistant'
+                  ? <TutorVoiceReply id={msg.id} content={msg.text} language={msg.language === 'te' || msg.language === 'en' ? msg.language : language} speech={speech} />
+                  : <RichRenderer content={msg.text} language={msg.language === 'te' || msg.language === 'en' ? msg.language : language} />}
                 {msg.citations && msg.citations.length > 0 && (
                   <div className="tutor-citations">
                     {msg.citations.map((c, idx) => (
@@ -337,7 +348,7 @@ export function AiTutorPanel({
                 <div className="tutor-msg tutor-msg-assistant">
                   <strong>AI Tutor</strong>
                   {pendingReply.answer ? (
-                    <RichRenderer content={pendingReply.answer} language={language} />
+                    <TutorVoiceReply id="pending-reply" content={pendingReply.answer} language={pendingReply.language} speech={speech} />
                   ) : (
                     <p className="muted tutor-thinking" role="status"><span className="typing-dots" aria-hidden="true"><i /><i /><i /></span>Searching published course materials…</p>
                   )}
