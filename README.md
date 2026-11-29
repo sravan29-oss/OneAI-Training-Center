@@ -40,7 +40,7 @@ Open [the local website](http://localhost:5173). The API listens at [the local h
 | `TEACHING_SCAN_URL` | API | Optional HTTP malware-scanning webhook |
 | `TUTOR_API_KEY` or `OPENAI_API_KEY` | API | Optional OpenAI-compatible API key for AI Tutor |
 | `TUTOR_BASE_URL`, `TUTOR_MODEL` | API | Optional OpenAI-compatible endpoint & model (default `gpt-4o-mini`) |
-| `GEMINI_API_KEY`, `GEMINI_MODEL` | API | Optional Google Gemini API key & model (default `gemini-2.5-flash`) |
+| `GEMINI_API_KEY`, `GEMINI_MODEL` | API | Optional Google Gemini API key & model (default `gemini-3.5-flash-lite`) |
 | `TUTOR_ALLOW_GENERAL` | API | Set `true` to allow clearly labeled general AI knowledge beyond lesson excerpts |
 | `TUTOR_DAILY_LIMIT` | API | Daily AI Tutor question limit per student (default `80`) |
 

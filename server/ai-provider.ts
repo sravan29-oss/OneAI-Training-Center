@@ -1,5 +1,13 @@
 import { ensure, HttpError } from './core.js';
 
+const defaultGeminiModel = 'gemini-3.5-flash-lite';
+
+function geminiModel() {
+  const configured = process.env.GEMINI_MODEL?.trim().replace(/^models\//, '');
+  // Migrate the previous application default, including existing deploy settings.
+  return !configured || configured === 'gemini-2.5-flash' ? defaultGeminiModel : configured;
+}
+
 type GeminiErrorBody = { error?: { status?: string; details?: { reason?: string }[] } };
 
 export function geminiProviderError(status: number, body: GeminiErrorBody): HttpError {
@@ -56,7 +64,7 @@ export function aiProviderStatus() {
     return { configured: true, provider: 'openai-compatible', model: process.env.TUTOR_MODEL || 'gpt-4o-mini' };
   }
   if (process.env.GEMINI_API_KEY) {
-    return { configured: true, provider: 'gemini', model: process.env.GEMINI_MODEL || 'gemini-2.5-flash' };
+    return { configured: true, provider: 'gemini', model: geminiModel() };
   }
   return { configured: false, provider: 'unconfigured', model: null };
 }
@@ -167,10 +175,11 @@ export async function generateTutorResponse(req: TutorRequest): Promise<TutorAns
 
   const geminiKey = process.env.GEMINI_API_KEY;
   if (geminiKey) {
+    const model = geminiModel();
     if (!req.evidence.length && !allowGeneral) {
       return {
         configured: true,
-        provider: 'gemini:' + (process.env.GEMINI_MODEL || 'gemini-2.5-flash'),
+        provider: 'gemini:' + model,
         citations: [],
         usedGeneralKnowledge: false,
         answer: req.language === 'te'
@@ -178,7 +187,6 @@ export async function generateTutorResponse(req: TutorRequest): Promise<TutorAns
           : 'I could not find evidence for this question in the published lesson material. Please use **Ask Faculty** for an instructor answer.',
       };
     }
-    const model = process.env.GEMINI_MODEL || 'gemini-2.5-flash';
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`;
     const contents = [
       ...req.history.map(m => ({ role: m.role === 'assistant' ? 'model' : 'user', parts: [{ text: m.text }] })),

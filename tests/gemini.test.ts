@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { geminiProviderError, generateTutorResponse, type TutorRequest } from '../server/ai-provider.js';
+import { aiProviderStatus, geminiProviderError, generateTutorResponse, type TutorRequest } from '../server/ai-provider.js';
 import { rank } from '../server/tutor.js';
 
 test('Gemini errors disclose safe categories and retain faculty guidance', () => {
@@ -32,8 +32,10 @@ test('Gemini sends credentials in headers, carries learning context and filters 
   delete process.env.OPENAI_API_KEY;
   const request: TutorRequest = { courseName: 'Published course', weekNumber: 1, dayNumber: 1, lessonTitle: 'Token prediction', currentSection: 'Instructor PDF', language: 'en', question: 'Explain token prediction', evidence: [{ source: 'Instructor PDF', kind: 'teaching_file', text: 'Models predict tokens.' }], history: [] };
   let calls = 0;
+  let requestedModel = '';
   globalThis.fetch = async (url, init) => {
     calls++;
+    requestedModel = new URL(String(url)).pathname.split('/').at(-1)!.split(':')[0];
     assert.equal(String(url).includes('unit-test-secret'), false);
     assert.equal(new Headers(init?.headers).get('x-goog-api-key'), 'unit-test-secret');
     const sent = JSON.parse(String(init?.body));
@@ -49,8 +51,17 @@ test('Gemini sends credentials in headers, carries learning context and filters 
   };
   const result = await generateTutorResponse(request);
   assert.equal(result.provider, 'gemini:test-model');
+  assert.equal(requestedModel, 'test-model');
   assert.equal(result.answer, 'Models predict the next token.');
   assert.equal(calls, 1);
+  delete process.env.GEMINI_MODEL;
+  assert.equal(aiProviderStatus().model, 'gemini-3.5-flash-lite');
+  process.env.GEMINI_MODEL = ' models/gemini-2.5-flash ';
+  assert.equal(aiProviderStatus().model, 'gemini-3.5-flash-lite');
+  const migrated = await generateTutorResponse(request);
+  assert.equal(migrated.provider, 'gemini:gemini-3.5-flash-lite');
+  assert.equal(requestedModel, 'gemini-3.5-flash-lite');
+  assert.equal(calls, 2);
   globalThis.fetch = async () => Response.json({ error: { status: 'RESOURCE_EXHAUSTED' } }, { status: 429 });
   await assert.rejects(generateTutorResponse(request), /RESOURCE_EXHAUSTED/);
 });
