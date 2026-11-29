@@ -41,6 +41,7 @@ export function HomeIntro() {
   }, []);
 
   return <dialog className="home-intro" ref={ref} aria-label="Welcome to One AI Training Center">
+    <div className="intro-particles" aria-hidden="true" />
     <div className="intro-stage" aria-hidden="true">
       <svg className="intro-network" viewBox="0 0 600 320" focusable="false">
         <g className="intro-orbits">
@@ -52,7 +53,8 @@ export function HomeIntro() {
           <circle className="intro-dot" cx={x} cy={y} r="4" />
           <text x={x} y={y + 23} textAnchor="middle">{label}</text>
         </g>)}
-        <circle className="intro-core" cx="300" cy="156" r="12" />
+        <circle className="intro-core-ring" cx="300" cy="156" r="26" />
+        <circle className="intro-core" cx="300" cy="156" r="11" />
       </svg>
       <div className="intro-brand">
         <img src="/one-ai-logo.webp" width="230" height="106" alt="" />

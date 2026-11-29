@@ -25,8 +25,8 @@ function PublicCourseOverview({ course, detail = false }: { course: Course; deta
       <div className="public-curriculum-row">
         <CourseThumbnail course={course} className="public-curriculum-cover" />
         <div className="public-curriculum-body">
-          <div className="actions">
-            {!detail && <h3><Link to={'/courses/' + encodeURIComponent(course.slug)}>{course.title}</Link></h3>}
+          {!detail && <h2><Link to={'/courses/' + encodeURIComponent(course.slug)}>{course.title}</Link></h2>}
+          <div className="actions public-course-meta">
             {course.level && <span className="tag">{course.level}</span>}
             {course.category && <span className="tag">{course.category}</span>}
             {course.languages && <span className="tag">{course.languages}</span>}
@@ -107,7 +107,7 @@ function HeroPreview() {
 function Benefits() { return <div className="benefits">{benefits.map(({ title, body, Icon }) => <article className="card" key={title}><span className="feature-icon"><Icon size={23} /></span><h3>{title}</h3><p>{body}</p></article>)}</div>; }
 function Contact() {
   const action = useAction();
-  return <section className="wrap public-section"><Heading title="Contact the training center" description="Ask about enrollment, the curriculum, or access to your portal." /><form className="card form" onSubmit={event => action.run({ path: '/contact', method: 'POST', data: Object.fromEntries(formValues(event)) })}><label>Name<input name="name" required maxLength={180} /></label><label>Email<input type="email" name="email" required /></label><label>Message<textarea name="body" required rows={6} /></label><button className="button primary" disabled={action.pending}>Send message</button><Feedback action={action} /></form></section>;
+  return <section className="wrap public-section public-contact"><Heading title="Contact the training center" description="Ask about enrollment, the curriculum, or access to your portal." /><form className="card form" onSubmit={event => action.run({ path: '/contact', method: 'POST', data: Object.fromEntries(formValues(event)) })}><label>Name<input name="name" required maxLength={180} /></label><label>Email<input type="email" name="email" required /></label><label>Message<textarea name="body" required rows={6} /></label><button className="button primary" disabled={action.pending}>Send message</button><Feedback action={action} /></form></section>;
 }
 export function Public() {
   const [menu, setMenu] = useState(false);
@@ -120,11 +120,30 @@ export function Public() {
       <Route path="program" element={<section className="wrap public-section"><Heading title="Training programs" description="Instructor-authored courses with bilingual lessons, PDFs, videos, quizzes, and assignments." /><Curriculum /><div className="actions spaced"><Link to="/curriculum" className="button secondary">Browse curriculum</Link><Link to="/benefits">Course benefits</Link><Link to="/methodology">Learning methodology</Link><Link to="/register" className="button primary">Create student account</Link></div></section>} />
       <Route path="about" element={<section className="wrap public-section"><Heading title="About One AI Training Center" description="A practical AI training program for beginners and working learners." /><div className="card prose"><h2>Learn by doing</h2><p>The training center teaches learners how to use and evaluate AI in day-to-day work. The course starts with model basics and builds toward a project you can demonstrate, test, and explain.</p><div className="actions"><Link to="/program">Explore the program</Link><Link to="/methodology">See how lessons work</Link></div></div></section>} />
       <Route path="benefits" element={<section className="wrap public-section"><Heading title="Course benefits" description="Develop skills you can demonstrate with completed exercises and a final project." /><Benefits /><article className="card prose spaced"><h2>Certificate of completion</h2><p>Eligible learners can download a certificate after completing the course and passing the required assessments. Each issued certificate has a public verification ID.</p><Link to="/verify">Verify a certificate</Link></article></section>} />
-      <Route path="methodology" element={<section className="wrap public-section"><Heading title="Learning methodology" description="Study the concept, use it on a concrete example, then review your work." /><article className="card prose"><h2>Daily lessons</h2><p>Read the theory in English or Telugu, follow a tool demonstration, and try the exercise using the supplied sample input. Keep evidence of what worked and evaluate how the output changes when you change the input.</p><h2>Weekly review</h2><p>Take timed assessments and read the explanations. Submit practical work for faculty review and use the feedback to improve the next exercise.</p><h2>Final project</h2><p>Build a small AI-powered workflow around a measurable task, test it on fresh cases, and present the results and limitations.</p><Link to="/curriculum">Browse the daily lessons</Link></article></section>} />
+      <Route path="methodology" element={
+        <section className="wrap public-section">
+          <Heading title="Learning methodology" description="Study the concept, use it on a concrete example, then review your work." />
+          <article className="methodology-steps prose">
+            <section><h2>Daily lessons</h2><p>Read the theory in English or Telugu, follow a tool demonstration, and try the exercise using the supplied sample input. Keep evidence of what worked and evaluate how the output changes when you change the input.</p></section>
+            <section><h2>Weekly review</h2><p>Take timed assessments and read the explanations. Submit practical work for faculty review and use the feedback to improve the next exercise.</p></section>
+            <section><h2>Final project</h2><p>Build a small AI-powered workflow around a measurable task, test it on fresh cases, and present the results and limitations.</p></section>
+          </article>
+          <Link className="button secondary spaced" to="/curriculum">Browse the daily lessons <ArrowRight size={16} aria-hidden="true" /></Link>
+        </section>
+      } />
       <Route path="contact" element={<Contact />} />
       <Route path="*" element={<section className="wrap public-section"><PageNotFound homeTo="/" homeLabel="Back to home" /></section>} />
     </Routes></main>
-    <footer className="site-footer"><div className="wrap footer-inner"><Brand /><nav aria-label="Footer navigation"><Link to="/program">Programs</Link><Link to="/methodology">Learning Experience</Link><Link to="/contact">Contact</Link><Link to="/verify">Verify a certificate</Link><Link to="/login/faculty">Faculty login</Link><Link to="/login/admin">Admin login</Link></nav></div></footer></div>;
+    <footer className="site-footer">
+      <div className="wrap footer-inner">
+        <Brand />
+        <nav aria-label="Footer navigation">
+          <div><Link to="/program">Programs</Link><Link to="/methodology">Learning Experience</Link><Link to="/contact">Contact</Link></div>
+          <div><Link to="/verify">Verify a certificate</Link><Link to="/login/faculty">Faculty login</Link><Link to="/login/admin">Admin login</Link></div>
+        </nav>
+      </div>
+    </footer>
+  </div>;
 }
 const roles = ['student', 'faculty', 'admin'];
 function safeNextPath(raw: string | null) {
@@ -143,7 +162,7 @@ export function Access({ register = false }: { register?: boolean }) {
   const [pending, setPending] = useState(false);
   if (!roles.includes(role)) return <Navigate to="/login/student" replace />;
   if (user && (register || user.roleName === role.toUpperCase())) return <Navigate to={nextPath} replace />;
-  return <div className="auth-layout"><div className="auth-main"><Brand /><div className="auth-form">
+  return <main className="auth-layout"><div className="auth-main"><Brand /><div className="auth-form">
     <Heading title={register ? 'Create your student account' : role[0].toUpperCase() + role.slice(1) + ' sign in'} description={register ? 'Create your account to join courses assigned by One AI Training Center.' : 'Sign in to access your training portal.'} />
     {expired && !error && <Status error="Your session has expired. Please sign in again to continue." />}
     {user && !register && <Status message={`Currently signed in as ${user.roleName.toLowerCase()} (${user.email}). Signing in here will switch to ${role}.`} />}
@@ -162,12 +181,12 @@ export function Access({ register = false }: { register?: boolean }) {
       <Status error={error} /><button className="button primary" disabled={pending || loading}>{pending ? 'Please wait…' : register ? 'Create account' : 'Sign in'}</button>
     </form>
     <div className="actions auth-links">{register ? <Link to="/login/student">Already enrolled? Sign in</Link> : <>{role === 'student' && <Link to="/register">Create student account</Link>}{roles.filter(value => value !== role).map(value => <Link key={value} to={{ pathname: '/login/' + value, search: location.search }}>{value[0].toUpperCase() + value.slice(1)} login</Link>)}</>}</div>
-  </div></div><div className="auth-aside"><HeroPreview /></div></div>;
+  </div></div><aside className="auth-aside"><HeroPreview /></aside></main>;
 }
 export function Verification() {
   const { id = '' } = useParams();
   const navigate = useNavigate();
   const query = useData<Certificate>('/certificates/' + encodeURIComponent(id), !!id);
-  return <><header className="site-header"><div className="wrap site-nav"><Brand /></div></header><main className="wrap public-section"><Heading title="Verify a certificate" description="Enter the certificate ID printed on a One AI Training Center certificate." /><form className="card form" key={id} onSubmit={event => { const value = String(formValues(event).get('id')).trim(); if (value) navigate('/verify/' + encodeURIComponent(value)); }}><label>Certificate ID<input name="id" required maxLength={80} defaultValue={id} /></label><button className="button primary">Verify certificate</button></form>{id && <Data query={query}>{item => <article className="card spaced"><h2>{item.studentName}</h2><p>{item.courseTitle} · {item.duration} days</p><p>Issued {formatDate(item.issuedAt)}</p><Status message="Verified certificate" /></article>}</Data>}</main></>;
+  return <div className="certificate-page"><header className="site-header"><div className="wrap site-nav"><Brand /></div></header><main className="wrap public-section"><Heading title="Verify a certificate" description="Enter the certificate ID printed on a One AI Training Center certificate." /><form className="card form" key={id} onSubmit={event => { const value = String(formValues(event).get('id')).trim(); if (value) navigate('/verify/' + encodeURIComponent(value)); }}><label>Certificate ID<input name="id" required maxLength={80} defaultValue={id} /></label><button className="button primary">Verify certificate</button></form>{id && <Data query={query}>{item => <article className="card spaced"><h2>{item.studentName}</h2><p>{item.courseTitle} · {item.duration} days</p><p>Issued {formatDate(item.issuedAt)}</p><Status message="Verified certificate" /></article>}</Data>}</main></div>;
 }
 

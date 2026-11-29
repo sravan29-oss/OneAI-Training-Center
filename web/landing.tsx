@@ -304,24 +304,18 @@ export default function LandingPage() {
               </p>
             </div>
           </Reveal>
-          <div className="journey-grid">
-            {journey.map(({ title, body, Icon }, index) => (
-              <Reveal key={title}>
-                <article className="journey-step">
-                  <div className="journey-top">
+          <ol className="journey-grid">
+            {journey.map(({ title, body, Icon }) => (
+              <li key={title}>
+                <Reveal className="journey-step">
                     <span className="feature-icon">
-                      <Icon size={22} />
+                      <Icon size={22} aria-hidden="true" />
                     </span>
-                    <span className="journey-number">
-                      {String(index + 1).padStart(2, '0')}
-                    </span>
-                  </div>
-                  <h3>{title}</h3>
-                  <p>{body}</p>
-                </article>
-              </Reveal>
+                    <div><h3>{title}</h3><p>{body}</p></div>
+                </Reveal>
+              </li>
             ))}
-          </div>
+          </ol>
         </div>
       </section>
       <section className="wrap premium-section tutor-showcase">

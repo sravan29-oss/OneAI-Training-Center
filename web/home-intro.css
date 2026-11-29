@@ -9,7 +9,7 @@
   padding: 0;
   border: 0;
   overflow: hidden;
-  background: radial-gradient(ellipse at 50% 48%, #154478, #0d2045 42%, #07142b 76%);
+  background: radial-gradient(ellipse at 50% 48%, #163956, #0b1d38 42%, #050e20 76%);
   color: #fff;
 }
 .home-intro[open] {
@@ -18,18 +18,42 @@
   animation: intro-away .36s ease-in 3.1s forwards;
 }
 .home-intro::backdrop { background: transparent; }
+.intro-particles {
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(circle, #97d9ffb0 0 1px, transparent 2px) 12px 35px / 137px 97px,
+    radial-gradient(circle, #819fff66 0 1px, transparent 2px) 81px 60px / 183px 151px;
+  mask-image: radial-gradient(ellipse, #000 5%, transparent 78%);
+  animation: particle-drift 1.9s ease-out both;
+}
 .intro-stage { position: relative; display: grid; place-items: center; width: min(96vw, 850px); }
 .intro-network { grid-area: 1/1; width: 100%; overflow: visible; animation: network-gather .65s ease-in 1.65s both; }
 .intro-network text { fill: #e4f4ff; font: 600 13px system-ui, sans-serif; animation: node-light .45s .35s both; }
 .intro-orbits { fill: none; stroke: #79c6ff50; stroke-dasharray: 2 7; transform-origin: center; animation: orbit-turn 2.2s ease-out both; }
-.intro-wire { fill: none; stroke: #76dcff; stroke-width: 1.4; stroke-dasharray: 1; animation: connect-wire .85s ease-out both; }
+.intro-wire { fill: none; stroke: #76dcff; stroke-width: 1.4; stroke-dasharray: 1; animation: connect-wire .85s ease-out .18s both; }
+.intro-network g:nth-of-type(even) .intro-wire { stroke: #6692ff; animation-delay: .32s; }
 .intro-dot, .intro-core { fill: #bdffff; filter: drop-shadow(0 0 6px #56d7f2); animation: node-light .45s .15s both; }
-.intro-core { filter: drop-shadow(0 0 15px #77eaff); }
+.intro-core { filter: drop-shadow(0 0 15px #77eaff); animation-delay: .6s; }
+.intro-core-ring {
+  fill: none;
+  stroke: #75d5fc;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: core-pulse .9s ease-out .6s both;
+}
 .intro-brand { grid-area: 1/1; display: grid; justify-items: center; gap: .6rem; animation: brand-reveal .55s 1.76s both; }
 .intro-brand img { width: clamp(145px, 29vw, 230px); height: auto; padding: 10px 17px; border-radius: 16px; background: #f7fbff; box-shadow: 0 0 55px #58baff44; }
 .intro-brand strong { margin-top: 9px; font-size: clamp(.9rem, 2.7vw, 1.45rem); letter-spacing: .13em; }
 .intro-brand small { font-size: .67rem; letter-spacing: .15em; color: #abdbfc; }
 .intro-skip { position: absolute; right: max(20px, env(safe-area-inset-right)); bottom: max(24px, env(safe-area-inset-bottom)); display: flex; gap: 9px; align-items: center; min-height: 44px; padding: 0 18px; color: white; background: #ffffff12; border: 1px solid #bfd9ff66; border-radius: 24px; }
+.intro-skip:hover { background: #ffffff25; }
+@keyframes particle-drift { from { opacity: 0; transform: translateY(14px); } to { opacity: .65; transform: translateY(0); } }
+@keyframes core-pulse {
+  0% { opacity: 0; transform: scale(.35); }
+  25% { opacity: .9; }
+  100% { opacity: 0; transform: scale(1.7); }
+}
 @keyframes connect-wire { from { stroke-dashoffset: 1; } to { stroke-dashoffset: 0; } }
 @keyframes node-light { from { opacity: 0; } to { opacity: 1; } }
 @keyframes orbit-turn { from { transform: rotate(-12deg); opacity: 0; } to { transform: rotate(4deg); opacity: 1; } }
