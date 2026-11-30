@@ -59,6 +59,8 @@ test('teacher voice API enforces role and budget, keeps the credential server-si
   assert.equal((await request('', student, preview)).status, 503);
   assert.deepEqual((await (await request('', student)).json()).voices, []);
   process.env.SARVAM_API_KEY = 'fixture-private-key';
+  assert.equal((await request('', student, preview)).status, 503);
+  process.env.SARVAM_TTS_ENABLED = 'true';
 
   let providerStatus = 200;
   let failNetwork = false;

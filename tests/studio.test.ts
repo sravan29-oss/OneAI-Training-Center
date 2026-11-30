@@ -400,7 +400,9 @@ test('full studio workflow: course builder, uploads, PDF viewer links, video con
   assert.equal(statusUnconf.configured, false);
 
   const dashTutor = (await req('/tutor/ask', 200, { method: 'POST', token: studentAToken, data: { question: 'What is perceptron?', language: 'en' } })).data;
-  assert.equal(dashTutor.needsContext, true);
+  assert.equal(dashTutor.needsContext, false);
+  assert.equal(dashTutor.configured, false);
+  assert.equal(dashTutor.threadId, null);
 
   const unconfiguredAsk = (await req('/tutor/lessons/' + day1.id + '/ask', 200, { method: 'POST', token: studentAToken, data: { question: 'What does perceptron do with weights and activation threshold?', language: 'en', section: secIds.theory } })).data;
   assert.equal(unconfiguredAsk.needsContext, false);
@@ -417,13 +419,23 @@ test('full studio workflow: course builder, uploads, PDF viewer links, video con
     reqHttp.on('end', () => {
       const raw = Buffer.concat(chunks).toString('utf8');
       seenBodies.push(raw);
-      const parsed = JSON.parse(raw) as { messages: { content: string }[] };
+      const parsed = JSON.parse(raw) as { stream: boolean; messages: { content: string }[] };
+      const question = parsed.messages.at(-1)!.content;
+      const evidence = question.startsWith('{') ? (JSON.parse(question).officialExcerpts ?? []) as { source: string; reference: number }[] : [];
+      const pdf = evidence.find(item => item.source.includes('Course Syllabus PDF'));
       const sys = parsed.messages[0]?.content ?? '';
       const reply = sys.includes('Telugu')
         ? 'పెర్సెప్ట్రాన్ ఇన్‌పుట్‌లను బరువులతో గుణించి బయాస్ కలుపుతుంది (Perceptron Theory).'
         : 'From Perceptron Theory and Day 1 Perceptron Study Guide: it combines weighted inputs and bias.';
-      resHttp.writeHead(200, { 'Content-Type': 'application/json' });
-      resHttp.end(JSON.stringify({ choices: [{ message: { content: reply } }] }));
+      const output = reply + (pdf ? ' [' + pdf.reference + ']' : '');
+      if (parsed.stream) {
+        resHttp.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        resHttp.write('data: ' + JSON.stringify({ choices: [{ delta: { content: output.slice(0, 24) } }] }) + '\n\n');
+        resHttp.end('data: ' + JSON.stringify({ choices: [{ delta: { content: output.slice(24) } }] }) + '\n\ndata: [DONE]\n\n');
+      } else {
+        resHttp.writeHead(200, { 'Content-Type': 'application/json' });
+        resHttp.end(JSON.stringify({ choices: [{ message: { content: output } }] }));
+      }
     });
   });
   await new Promise<void>(resolve => mockAi.listen(0, '127.0.0.1', () => resolve()));
@@ -434,6 +446,33 @@ test('full studio workflow: course builder, uploads, PDF viewer links, video con
   try {
     const statusConf = (await req('/tutor/status', 200, { token: studentAToken })).data;
     assert.equal(statusConf.configured, true);
+
+    const general = (await req('/tutor/ask', 200, { method: 'POST', token: studentAToken, data: {
+      question: 'How do I build a React component?', grounding: 'auto',
+    } })).data;
+    assert.ok(general.threadId);
+    assert.equal(general.intent, 'general');
+    assert.deepEqual(general.citations, []);
+    assert.equal(JSON.parse(seenBodies.at(-1)!).messages.at(-1).content, 'How do I build a React component?');
+    const followup = { question: 'Explain that in Telugu', threadId: general.threadId, language: 'te', grounding: 'auto' };
+    await req('/tutor/ask', 404, { method: 'POST', token: studentBToken, data: followup });
+    const resumed = (await req('/tutor/ask', 200, { method: 'POST', token: studentAToken, data: followup })).data;
+    assert.equal(resumed.threadId, general.threadId);
+    assert.equal(resumed.intent, 'follow-up');
+    assert.equal(JSON.parse(seenBodies.at(-1)!).messages[1].content, 'How do I build a React component?');
+    const getChat = async () => (await req('/tutor/threads', 200, { token: studentAToken })).data.find((item: { id: string }) => item.id === general.threadId);
+    assert.equal((await getChat()).messages.length, 4);
+    const regenerated = (await req('/tutor/ask', 200, { method: 'POST', token: studentAToken, data: {
+      threadId: general.threadId, regenerate: true, language: 'te',
+    } })).data;
+    assert.equal(regenerated.replacedMessageId, (await getChat()).messages.at(-1).id);
+    assert.equal((await getChat()).messages.length, 4);
+    assert.deepEqual((await req('/tutor/threads', 200, { token: studentBToken })).data, []);
+    const unrelated = (await req('/tutor/ask', 200, { method: 'POST', token: studentAToken, data: {
+      courseId: course.id, question: 'How large is the Moon?', grounding: 'auto',
+    } })).data;
+    assert.equal(unrelated.intent, 'general');
+    assert.equal(JSON.parse(seenBodies.at(-1)!).messages.at(-1).content, 'How large is the Moon?');
 
     const syllabusQuestion = { courseId: course.id, question: 'How does spectral calibration correct sensor drift?', language: 'en' };
     const courseTutor = (await req('/tutor/ask', 200, { method: 'POST', token: studentAToken, data: syllabusQuestion })).data;

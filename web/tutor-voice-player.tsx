@@ -85,7 +85,10 @@ export function TutorVoiceReply({ id, content, language, speech }: {
   </>;
 }
 
-export function TutorVoiceSettings({ speech }: { speech: TutorSpeech }) {
+export function TutorVoiceSettings({ speech, autoRead = false, onAutoRead, autoVoice = true, onAutoVoice }: {
+  speech: TutorSpeech; autoRead?: boolean; onAutoRead?: (value: boolean) => void;
+  autoVoice?: boolean; onAutoVoice?: (value: boolean) => void;
+}) {
   const [previewLanguage, setPreviewLanguage] = useState<SpeechLanguage>('en');
   const preview = speech.playback?.id.startsWith('preview:') ? speech.playback : null;
   if (!speech.browserSupported && !speech.teacherAvailable) return null;
@@ -99,11 +102,17 @@ export function TutorVoiceSettings({ speech }: { speech: TutorSpeech }) {
   return <details className="tutor-voice-settings">
     <summary>Voice settings</summary>
     <label><input type="checkbox" checked={speech.preferences.enabled} onChange={event => speech.enable(event.target.checked)} /> Enable voice explanations</label>
-    {speech.teacherAvailable && speech.preferences.enabled && <div className="tutor-voice-options">
+    {speech.preferences.enabled && <div className="tutor-voice-options">
+      {onAutoVoice && <label><input type="checkbox" checked={autoVoice} onChange={event => onAutoVoice(event.target.checked)} /> Speak replies in voice mode</label>}
+      {onAutoRead && <label><input type="checkbox" checked={autoRead} onChange={event => onAutoRead(event.target.checked)} /> Speak replies in text chat</label>}
+      <label>Speech speed<select value={speech.preferences.rate} onChange={event => speech.updateSpeed(Number(event.target.value) as SpeechRate)}>
+        {speechRates.map(rate => <option key={rate} value={rate}>{rate}x</option>)}
+      </select></label>
+      {speech.teacherAvailable && <>
       <label>Voice source
         <select value={speech.useTeacher ? 'teacher' : 'browser'} onChange={event => speech.selectSource(event.target.value === 'browser' ? 'browser' : 'teacher')}>
-          <option value="teacher">Indian teacher voices</option>
-          {speech.browserSupported && <option value="browser">Browser voices</option>}
+          <option value="browser">Browser voices</option>
+          <option value="teacher">Indian teacher voices (uses Sarvam credits)</option>
         </select>
       </label>
       {speech.useTeacher && <>
@@ -125,6 +134,7 @@ export function TutorVoiceSettings({ speech }: { speech: TutorSpeech }) {
           {preview && ['starting', 'playing', 'paused'].includes(preview.phase) && <button type="button" className="button secondary" onClick={speech.stop}>Stop preview</button>}
         </div>
         {preview && <small role="status">{preview.error ?? (preview.phase === 'starting' ? 'Loading preview…' : preview.phase === 'playing' ? 'Playing preview' : 'Preview finished')}</small>}
+      </>}
       </>}
     </div>}
   </details>;

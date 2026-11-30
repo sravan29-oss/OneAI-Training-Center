@@ -41,7 +41,6 @@ Open [the local website](http://localhost:5173). The API listens at [the local h
 | `TUTOR_API_KEY` or `OPENAI_API_KEY` | API | Optional OpenAI-compatible API key for AI Tutor |
 | `TUTOR_BASE_URL`, `TUTOR_MODEL` | API | Optional OpenAI-compatible endpoint & model (default `gpt-4o-mini`) |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | API | Optional Google Gemini API key & model (default `gemini-3.5-flash-lite`) |
-| `TUTOR_ALLOW_GENERAL` | API | Set `true` to allow clearly labeled general AI knowledge beyond lesson excerpts |
 | `TUTOR_DAILY_LIMIT` | API | Daily AI Tutor question limit per student (default `80`) |
 
 ## Key workflows
@@ -79,7 +78,8 @@ Deploy the same Git commit to both services. Render applies Prisma migrations be
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Initial administrator only. Seeding does not change existing accounts. |
 | `TEACHING_S3_BUCKET`, `TEACHING_S3_ENDPOINT`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Private object storage for file uploads |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | Optional tutor settings |
-| `SARVAM_API_KEY` | Optional backend-only key for Indian teacher voices |
+| `SARVAM_TTS_ENABLED` | Optional backend opt-in to Sarvam TTS. Defaults to off. |
+| `SARVAM_API_KEY` | Backend-only key required when Sarvam TTS is enabled. |
 | `SARVAM_TTS_DAILY_CHAR_LIMIT`, `SARVAM_TTS_USER_DAILY_CHAR_LIMIT` | Optional daily generation limits. The defaults are 10,000 characters across the training center and 4,000 per student. |
 | `SARVAM_TTS_INR_PER_1000` | Optional cost estimate rate for admin diagnostics. The default is ₹2 per 1,000 characters. |
 
@@ -89,7 +89,28 @@ After deploy, check the Render `/api/health`, the Vercel `/api/auth/refresh?rest
 
 In AI Tutor, students can select an enrolled course and leave Day & Lesson set to **Whole course**. The tutor uses published course material, searchable PDF text, and unlocked lessons. Scanned PDFs need searchable text for tutoring. Re-upload PDFs above 12 MB if they were uploaded before PDF text indexing was added.
 
-Set `SARVAM_API_KEY` in the backend environment to enable Bulbul V4 Flash teacher voices. Keep the key out of the frontend environment and Git. In **AI Tutor → Voice settings**, select an Indian English or Telugu voice, preview it, or choose **Browser voices**. The player reads the displayed reply in order and applies speed changes without generating the audio again.
+
+### AI Tutor chat and voice
+
+The tutor reuses the authenticated `/api/tutor/ask` and `/api/tutor/threads` routes and the existing conversation tables. Select **General chat** in the **Course** menu to ask questions without enrollment. With a course selected, questions about the course, its documents and relevant follow-ups use scoped material. The composer's **Search course materials** action explicitly enables retrieval for that conversation view. General questions skip retrieval. Replies can use Markdown and cite the numbered excerpts used in the answer.
+
+The browser requests a text event stream. The server relays Gemini or compatible-provider deltas, then saves the completed turn. Stop generating aborts the request and discards partial output on the server. The history selector loads recent conversations in the selected course, week or lesson, or in General chat. The model sees up to 10 recent messages, each capped at 2,400 characters, plus relevant excerpts when applicable. Access checks still apply to course evidence. The tutor never reads faculty notes, answer keys or other students' records as retrieval context.
+
+Learning mode provides more detail. Conversation mode favors short, spoken-friendly answers. The microphone button dictates into the composer. The waveform button opens a continuing voice session using the browser's speech recognizer over HTTPS. Raw microphone audio stays outside this application's API and may be processed by the browser vendor's service. Only submitted transcripts go to the tutor. Supported desktop Chrome versions use an echo-cancelled microphone track. Other supported browsers use their native microphone recognition. New recognition results can interrupt speech, and the tutor filters phrases that match the current reply. Headphones reduce echo. Recognition language, support for mixed-language utterances, and installed playback voices vary by device. When voice fails, the conversation is still available as text.
+
+Browser synthesis is the default. Text replies play only on request unless the student enables auto-read. Voice conversations speak automatically unless disabled. When English and Telugu voices are both installed, playback can switch between them for mixed replies. If an installed voice is missing, read the transcript or install a compatible system voice.
+
+#### Costs and deployment
+
+- Keep the existing `GEMINI_API_KEY` and `GEMINI_MODEL` on the Render backend. The tutor uses that provider's existing account quota. It does not add a speech recognition subscription or a paid fallback.
+- Keep `SARVAM_TTS_ENABLED=false` for browser-only voice at no added API cost. To opt in to Sarvam, set `SARVAM_TTS_ENABLED=true` and a private `SARVAM_API_KEY` on Render, then select **Indian teacher voices** in the tutor. Configure character limits to match the budget. The setting does not guarantee free credit availability. [Sarvam pricing](https://docs.sarvam.ai/api/getting-started/pricing#text-to-speech)
+- Deploy the Render backend first using the existing API build and start commands, then deploy the Vercel frontend with the existing `VITE_API_URL`. This feature uses the existing database schema. No additional migration, billing plan, or frontend secret is required.
+- Use a student account to verify a general chat, a published PDF citation, and a microphone turn on each supported device. The API's Markdown stream and browser speech are separate. Voice starts after a response is complete.
+
+#### Self-hosted speech options
+
+AI4Bharat Indic Parler-TTS includes Telugu and English. AI4Bharat Indic-TTS provides Telugu and Indian English inference models. Chatterbox Telugu is a community fine-tune with a documented CUDA example. Their model cards establish language support, but playback clarity, code switching and latency need benchmarks on the target hardware. If you have a suitable machine, run the selected model in a private HTTP worker, benchmark the same English, Telugu and Tenglish prompts there, and adapt the existing backend voice provider interface to that worker. Reuse the authenticated voice route, input limits and cache. The current Render service has no measured capacity for neural inference, so it hosts the LMS API and leaves inference off the Render service. [Indic Parler-TTS model card](https://huggingface.co/ai4bharat/indic-parler-tts) | [Indic-TTS inference](https://github.com/AI4Bharat/Indic-TTS/tree/master/inference) | [Chatterbox Telugu model card](https://huggingface.co/shankarpandala/chatterbox-telugu)
+
 
 The authenticated `GET /api/tutor/voice` endpoint lists the configured voices. `POST /api/tutor/voice` generates one MP3 segment or a fixed preview. `GET /api/tutor/voice/usage` is restricted to administrators. Admins can see the daily totals in **System settings → Teacher voice usage**. Limits reset at midnight IST. The estimate counts characters reserved before calling the provider, so failed or timed-out requests can make it higher than the provider's actual bill. The private audio cache is bounded in memory and expires after one hour. [Sarvam pricing](https://docs.sarvam.ai/api/getting-started/pricing)
 

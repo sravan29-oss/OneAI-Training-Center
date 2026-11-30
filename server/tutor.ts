@@ -1,16 +1,20 @@
-import { Router } from 'express';
+import { Router, type Request, type Response } from 'express';
 import rateLimit from 'express-rate-limit';
 import { z } from 'zod';
-import { actor, body, canReview, courseScope, db, ensure, id, roles, route, studentScope, verifyLogin } from './core.js';
+import { actor, HttpError, body, canReview, courseScope, db, ensure, id, roles, route, studentScope, verifyLogin } from './core.js';
 import { accessibleLesson, studentCourses } from './course-access.js';
 import { pathState } from './studio-access.js';
 import { sectionCategory, sectionsSchema } from '../shared/studio.js';
 import { generateTutorResponse, aiProviderStatus, type TutorEvidence } from './ai-provider.js';
 import { extractPdfText, readStoredFile } from './teaching-storage.js';
 import { tutorVoice } from './tutor-voice.js';
+import { tutorIntent } from './tutor-context.js';
 
 export const tutor = Router();
-tutor.use(verifyLogin);
+tutor.use(verifyLogin, (_req, res, next) => {
+  res.set('Cache-Control', 'private, no-store');
+  next();
+});
 tutor.use('/voice', tutorVoice);
 const student = roles('STUDENT');
 
@@ -164,8 +168,8 @@ async function courseContext(userId: string, courseId: string, weekId?: string) 
   return { course, week };
 }
 
-async function gatherCourseEvidence(userId: string, courseId: string, weekId: string | undefined, language: 'en' | 'te', question: string) {
-  const { course, week } = await courseContext(userId, courseId, weekId);
+async function gatherCourseEvidence(userId: string, { course, week }: Awaited<ReturnType<typeof courseContext>>, language: 'en' | 'te', question: string, document: boolean) {
+  const courseId = course.id;
   const openLessons = (week ? [week] : course.modules).flatMap(module => module.lessons.filter(lesson => !lesson.access.locked));
   const words = tokens(question);
   const relevance = (text: string) => [...tokens(text)].filter(word => words.has(word)).length;
@@ -195,7 +199,8 @@ async function gatherCourseEvidence(userId: string, courseId: string, weekId: st
     lessonEvidence.push(...passages.map(p => ({ ...p, source: 'Day ' + candidate.day + ' · ' + candidate.title + ' · ' + p.source })));
   }
   const passages = [...documents, ...lessonEvidence];
-  const ranked = rank(passages, question);
+  const documentsOnly = document ? passages.filter(p => p.source.includes('Document: ')) : [];
+  const ranked = rank(documentsOnly.length ? documentsOnly : passages, question);
   const overview = {
     source: 'Course overview: ' + course.title,
     kind: 'course_resource' as const,
@@ -203,7 +208,7 @@ async function gatherCourseEvidence(userId: string, courseId: string, weekId: st
       'Available lessons: ' + openLessons.map(lesson => 'Day ' + lesson.day + ' ' + lesson.title).join('; ')].join('\n').slice(0, 1600),
   };
   // Keep reference excerpts available for broad and cross-language questions.
-  const evidence = ranked.length ? ranked : passages.slice(0, 4).map(p => ({ ...p, text: p.text.slice(0, 850) }));
+  const evidence = ranked.length ? ranked : (documentsOnly.length ? documentsOnly : passages).slice(0, 4).map(p => ({ ...p, text: p.text.slice(0, 850) }));
   return { course, week, evidence: [overview, ...evidence] };
 }
 
@@ -214,7 +219,13 @@ const limiter = rateLimit({
   message: { error: 'Please wait a minute before sending another tutor question.' },
 });
 
-const dailyLimit = Math.max(10, Number(process.env.TUTOR_DAILY_LIMIT) || 80);
+const dailyLimit = Math.max(1, Math.floor(Number(process.env.TUTOR_DAILY_LIMIT) || 80));
+const dailyLimiter = rateLimit({
+  windowMs: 86_400_000,
+  limit: dailyLimit,
+  keyGenerator: (_req, res) => actor(res).id,
+  message: { error: 'Daily AI Tutor question limit reached. Please continue tomorrow or ask faculty.' },
+});
 
 async function enforceDailyQuota(studentId: string) {
   const since = new Date(Date.now() - 86_400_000);
@@ -233,16 +244,16 @@ tutor.get('/threads', student, route(async (req, res) => {
   if (courseId) await courseContext(user.id, courseId, weekId);
   if (lessonId) await accessibleLesson(user, lessonId);
   const threads = await db.tutorThread.findMany({
-    where: { studentId: user.id, course: courseScope(user), courseId, ...(courseId ? { lessonId: lessonId ?? null } : { lessonId }),
+    where: { studentId: user.id, ...(courseId && { course: courseScope(user) }), courseId: courseId ?? (lessonId ? undefined : null), lessonId: lessonId ?? null,
       ...(courseId && !lessonId && { sectionKey: weekId ?? '' }) },
     include: {
       lesson: { select: { id: true, day: true, title: true, module: { select: { position: true, courseId: true } } } },
-      messages: { orderBy: { createdAt: 'asc' } },
+      messages: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 80 },
     },
     orderBy: { updatedAt: 'desc' },
     take: 25,
   });
-  res.json(threads);
+  res.json(threads.map(thread => ({ ...thread, messages: thread.messages.reverse() })));
 }));
 
 tutor.delete('/threads/:id', student, route(async (req, res) => {
@@ -253,148 +264,155 @@ tutor.delete('/threads/:id', student, route(async (req, res) => {
 
 tutor.get('/lessons/:id/threads', student, route(async (req, res) => {
   await accessibleLesson(actor(res), req.params.id);
-  res.json(await db.tutorThread.findMany({
+  const threads = await db.tutorThread.findMany({
     where: { lessonId: req.params.id, studentId: actor(res).id },
-    include: { messages: { orderBy: { createdAt: 'asc' } } },
+    include: { messages: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 80 } },
     orderBy: { updatedAt: 'desc' },
     take: 20,
-  }));
+  });
+  res.json(threads.map(thread => ({ ...thread, messages: thread.messages.reverse() })));
 }));
 
-async function handleAsk(userId: string, lessonId: string | undefined, input: { courseId?: string; weekId?: string; question: string; language: 'en' | 'te'; section?: string; threadId?: string }) {
+const askInput = z.object({
+  courseId: id.optional(),
+  weekId: id.optional(),
+  lessonId: id.optional(),
+  question: z.string().trim().min(2).max(1800).optional(),
+  language: z.enum(['en', 'te']).default('en'),
+  section: z.string().max(180).optional(),
+  threadId: id.optional(),
+  mode: z.enum(['learning', 'conversation']).default('learning'),
+  grounding: z.enum(['auto', 'course']).optional(),
+  regenerate: z.boolean().optional(),
+}).refine(value => value.regenerate ? Boolean(value.threadId) : Boolean(value.question), 'Enter a question or select a conversation to regenerate');
+
+async function handleAsk(user: ReturnType<typeof actor>, input: z.infer<typeof askInput>,
+  signal: AbortSignal, onDelta?: (text: string) => void) {
+  const userId = user.id;
   await enforceDailyQuota(userId);
-  ensure(!input.weekId || input.courseId || lessonId, 400, 'Select a course for this week');
-
-  if (!lessonId && !input.courseId) {
-    const enrolled = await studentCourses(userId);
-    const available = enrolled.map(c => ({
-      courseId: c.id,
-      courseTitle: c.title,
-      weeks: c.modules.map(m => ({
-        week: m.position,
-        title: m.title,
-        locked: m.access.locked,
-        lessons: m.lessons.filter(l => !l.access?.locked).map(l => ({ id: l.id, day: l.day, title: l.title })),
-      })),
-    }));
-    const te = input.language === 'te';
-    return {
-      needsContext: true,
-      threadId: null,
-      answer: te
-        ? 'దయచేసి ముందుగా మీరు చదువుతున్న **కోర్సు, వారం, రోజు మరియు పాఠాన్ని** ఎంచుకోండి. అప్పుడు ఆ పాఠంలోని అధికారిక సమాచారం ఆధారంగా ఖచ్చితమైన సమాధానం ఇవ్వగలను.'
-        : 'Please select an enrolled **Course** so I can answer using its official material.',
-      availableLessons: available,
-      citations: [],
-    };
-  }
-
-  let context: {
-    courseId: string; courseName: string; weekId?: string; weekNumber?: number; dayNumber?: number;
-    lessonId?: string; lessonTitle?: string; section: string; language: 'en' | 'te';
-  };
-  let evidence: TutorEvidence[];
-  if (lessonId) {
-    const accessible = await accessibleLesson({ id: userId, roleName: 'STUDENT', name: '', email: '' }, lessonId);
-    ensure(!input.courseId || input.courseId === accessible.module.courseId, 404, 'Lesson unavailable');
-    ensure(!input.weekId || input.weekId === accessible.moduleId, 404, 'Lesson unavailable for this week');
-    const { lesson, passages, currentTitle } = await gatherLessonEvidence(userId, accessible.id, input.language, input.section);
-    evidence = rank(passages, input.question, currentTitle);
-    context = {
-      courseId: lesson.module.courseId, courseName: lesson.module.course.title,
-      weekId: lesson.moduleId, weekNumber: lesson.module.position, dayNumber: lesson.day, lessonId: lesson.id,
-      lessonTitle: lesson.title, section: currentTitle ?? 'Lesson Overview', language: input.language,
-    };
-  } else {
-    const { course, week, evidence: courseEvidence } = await gatherCourseEvidence(userId, input.courseId!, input.weekId, input.language, input.question);
-    evidence = courseEvidence;
-    context = { courseId: course.id, courseName: course.title, weekId: week?.id, weekNumber: week?.position,
-      section: week ? `Week ${week.position} · ${week.title}` : 'Course Overview', language: input.language };
-  }
-  const thread = input.threadId
-    ? await db.tutorThread.findFirst({
-        where: { id: input.threadId, studentId: userId, courseId: context.courseId, lessonId: context.lessonId ?? null,
-          ...(!lessonId && { sectionKey: context.weekId ?? '' }) },
-        include: { messages: { orderBy: { createdAt: 'desc' }, take: 8 } },
-      })
-    : null;
+  ensure(!input.weekId || input.courseId || input.lessonId, 400, 'Select a course for this week.');
+  const lesson = input.lessonId ? await accessibleLesson(user, input.lessonId) : undefined;
+  ensure(!lesson || !input.courseId || input.courseId === lesson.module.courseId, 404, 'Lesson unavailable');
+  ensure(!lesson || !input.weekId || input.weekId === lesson.moduleId, 404, 'Lesson unavailable for this week');
+  const courseId = lesson?.module.courseId ?? input.courseId;
+  const selected = courseId && !lesson ? await courseContext(userId, courseId, input.weekId) : undefined;
+  const thread = input.threadId ? await db.tutorThread.findFirst({
+    where: { id: input.threadId, studentId: userId, courseId: courseId ?? null, lessonId: lesson?.id ?? null,
+      ...(!lesson && { sectionKey: selected?.week?.id ?? '' }) },
+    include: { messages: { orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 10 } },
+  }) : undefined;
   ensure(!input.threadId || thread, 404, 'Conversation unavailable');
 
-  const response = await generateTutorResponse({
-    ...context,
-    currentSection: context.section,
-    question: input.question,
-    evidence,
-    history: (thread?.messages ?? []).slice().reverse().map(m => ({ role: m.role as 'user' | 'assistant', text: m.text })),
+  const [lastReply, lastQuestion] = thread?.messages ?? [];
+  if (input.regenerate) {
+    ensure(lastReply?.role === 'assistant' && lastQuestion?.role === 'user', 400, 'There is no response to regenerate.');
+  }
+  const question = input.regenerate ? lastQuestion.text : input.question!;
+  const history = (thread?.messages ?? []).slice(input.regenerate ? 2 : 0);
+  const previousQuestion = history.find(message => message.role === 'user')?.text;
+  const previousReply = history.find(message => message.role === 'assistant');
+  const course = selected?.course;
+  const topics = [
+    lesson?.title, course?.title, selected?.week?.title,
+    ...(course?.modules ?? []).filter(module => !module.access.locked)
+      .flatMap(module => module.lessons.filter(item => !item.access.locked).map(item => item.title)),
+  ].filter((value): value is string => Boolean(value));
+  const routing = tutorIntent(question, {
+    selected: Boolean(courseId), topics, previousQuestion,
+    previouslyGrounded: Array.isArray(previousReply?.citations) && previousReply.citations.length > 0,
+    grounding: input.grounding ?? (courseId ? 'course' : 'auto'),
   });
 
-  const conversationId = await db.$transaction(async tx => {
-    const target =
-      thread ??
-      (await tx.tutorThread.create({
-        data: {
-          studentId: userId,
-          courseId: context.courseId,
-          lessonId: context.lessonId,
-          language: input.language,
-          sectionKey: lessonId ? input.section ?? '' : context.weekId ?? '',
-          title: input.question.slice(0, 72),
-        },
-      }));
-    await tx.tutorThread.update({ where: { id: target.id }, data: { updatedAt: new Date(), language: input.language } });
-    await tx.tutorMessage.create({
-      data: { threadId: target.id, role: 'user', text: input.question, language: input.language },
+  let section = lesson ? 'Lesson Overview' : selected?.week ? 'Week ' + selected.week.position + ' · ' + selected.week.title : 'Course Overview';
+  let evidence: TutorEvidence[] = [];
+  let courseName = course?.title;
+  if (routing.retrieve && lesson) {
+    const result = await gatherLessonEvidence(userId, lesson.id, input.language, input.section);
+    courseName = result.lesson.module.course.title;
+    section = result.currentTitle ?? section;
+    const documents = routing.intent === 'document' ? result.passages.filter(p => p.kind === 'teaching_file') : [];
+    evidence = rank(documents.length ? documents : result.passages, routing.query, result.currentTitle);
+    if (!evidence.length && documents.length) evidence = documents.slice(0, 3).map(p => ({ ...p, text: p.text.slice(0, 850) }));
+  } else if (routing.retrieve && selected) {
+    const result = await gatherCourseEvidence(userId, selected, input.language, routing.query, routing.intent === 'document');
+    evidence = result.evidence;
+  }
+  const context = courseId ? {
+    courseId, courseName, weekId: lesson?.moduleId ?? selected?.week?.id,
+    weekNumber: lesson?.module.position ?? selected?.week?.position,
+    dayNumber: lesson?.day, lessonId: lesson?.id, lessonTitle: lesson?.title, section, language: input.language,
+  } : undefined;
+  const response = await generateTutorResponse({
+    ...(routing.retrieve && context),
+    currentSection: routing.retrieve ? section : undefined,
+    language: input.language, question, evidence, mode: input.mode, intent: routing.intent,
+    history: history.reverse().map(message => ({ role: message.role as 'user' | 'assistant', text: message.text.slice(0, 2400) })),
+    signal, onDelta,
+  });
+  signal.throwIfAborted();
+
+  const reply = { ...response, needsContext: false, context, intent: routing.intent };
+  if (!response.configured) return { ...reply, threadId: null };
+
+  const threadId = await db.$transaction(async tx => {
+    signal.throwIfAborted();
+    const userTime = new Date(Math.max(Date.now(), (thread?.updatedAt.getTime() ?? 0) + 1));
+    const replyTime = new Date(userTime.getTime() + 1);
+    const target = thread ?? await tx.tutorThread.create({
+      data: { studentId: userId, courseId, lessonId: lesson?.id,
+        language: input.language, sectionKey: lesson ? input.section ?? '' : selected?.week?.id ?? '',
+        title: question.slice(0, 72), updatedAt: replyTime },
     });
-    await tx.tutorMessage.create({
-      data: {
-        threadId: target.id,
-        role: 'assistant',
-        text: response.answer,
-        language: input.language,
-        citations: response.citations,
-        provider: response.provider,
-      },
-    });
+    if (thread) {
+      const updated = await tx.tutorThread.updateMany({
+        where: { id: target.id, updatedAt: thread.updatedAt },
+        data: { updatedAt: replyTime, language: input.language },
+      });
+      ensure(updated.count, 409, 'This conversation changed in another request. Refresh it and try again.');
+    }
+    const data = { text: response.answer, language: input.language, citations: response.citations, provider: response.provider };
+    if (input.regenerate) {
+      await tx.tutorMessage.update({ where: { id: lastReply.id }, data });
+    } else {
+      await tx.tutorMessage.create({ data: { threadId: target.id, role: 'user', text: question, language: input.language, createdAt: userTime } });
+      await tx.tutorMessage.create({ data: { ...data, threadId: target.id, role: 'assistant', createdAt: replyTime } });
+    }
     return target.id;
   });
-
-  return {
-    needsContext: false,
-    configured: response.configured,
-    threadId: conversationId,
-    answer: response.answer,
-    citations: response.citations,
-    provider: response.provider,
-    usedGeneralKnowledge: response.usedGeneralKnowledge,
-    context,
-  };
+  return { ...reply, threadId, replacedMessageId: input.regenerate ? lastReply.id : undefined };
 }
 
-tutor.post('/ask', student, limiter, route(async (req, res) => {
-  const input = z.object({
-    courseId: id.optional(),
-    weekId: id.optional(),
-    lessonId: id.optional(),
-    question: z.string().trim().min(2).max(1800),
-    language: z.enum(['en', 'te']).default('en'),
-    section: z.string().max(180).optional(),
-    threadId: id.optional(),
-  }).parse(req.body);
-  res.json(await handleAsk(actor(res).id, input.lessonId, input));
-}));
+async function ask(req: Request, res: Response, lessonId?: string) {
+  const input = askInput.parse({ ...req.body, ...(lessonId && { lessonId }) });
+  const abort = new AbortController();
+  const disconnect = () => { if (!res.writableEnded) abort.abort(); };
+  res.once('close', disconnect);
+  const stream = (req.get('Accept') ?? '').includes('text/event-stream');
+  const emit = (payload: unknown) => {
+    if (abort.signal.aborted) return;
+    if (!res.headersSent) {
+      res.set({ 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'private, no-store, no-transform', 'X-Accel-Buffering': 'no' });
+      res.flushHeaders();
+    }
+    res.write('data: ' + JSON.stringify(payload) + '\n\n');
+  };
+  try {
+    const reply = await handleAsk(actor(res), input, abort.signal, stream ? text => emit({ delta: text }) : undefined);
+    if (abort.signal.aborted) return;
+    if (stream) { emit({ reply }); res.end(); }
+    else res.json(reply);
+  } catch (error) {
+    if (abort.signal.aborted) return;
+    if (!res.headersSent) throw error;
+    emit({ error: error instanceof HttpError ? error.message : 'The response was interrupted. Please try again.' });
+    res.end();
+  } finally {
+    res.off('close', disconnect);
+  }
+}
 
-tutor.post('/lessons/:id/ask', student, limiter, route(async (req, res) => {
-  const lessonId = id.parse(req.params.id);
-  const input = z.object({
-    courseId: id.optional(),
-    weekId: id.optional(),
-    question: z.string().trim().min(2).max(1800),
-    language: z.enum(['en', 'te']).default('en'),
-    section: z.string().max(180).optional(),
-    threadId: id.optional(),
-  }).parse(req.body);
-  res.json(await handleAsk(actor(res).id, lessonId, input));
-}));
+tutor.post('/ask', student, limiter, dailyLimiter, route((req, res) => ask(req, res)));
+tutor.post('/lessons/:id/ask', student, limiter, dailyLimiter, route((req, res) => ask(req, res, id.parse(req.params.id))));
 
 tutor.get('/doubts', route(async (req, res) => {
   const user = actor(res);

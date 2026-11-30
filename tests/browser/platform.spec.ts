@@ -459,6 +459,7 @@ test('studio end-to-end: admin draft workflow, filter tabs, PDF upload & viewer,
     });
     await uploadPanel.getByRole('button', { name: 'Upload resource' }).click();
     await expect(page.getByText('Uploaded "gradient-notes".')).toBeVisible();
+    await expect(page.getByText(/gradient-notes\.pdf.*Published/)).toBeVisible();
 
     // Add English theory, Video lecture, PDF notes sections
     await page.locator('.studio-add-sec select').selectOption('English theory');
@@ -619,7 +620,7 @@ test('studio end-to-end: admin draft workflow, filter tabs, PDF upload & viewer,
 
     await page.getByRole('button', { name: 'AI Tutor' }).click();
     await expect(page.getByText(courseTitle + ' · Week 1 · Day 1')).toBeVisible();
-    await page.getByPlaceholder('Ask a question about this lesson…').fill('What does gradient descent update?');
+    await page.getByRole('textbox', { name: 'Tutor question' }).fill('What does this lesson say gradient descent updates?');
     await page.getByRole('button', { name: 'Send' }).click();
     await expect(page.locator('.tutor-msg-assistant').last()).toContainText(/Day One Studio Lesson|Gradient descent|gradient/i);
 
@@ -643,7 +644,7 @@ test('studio end-to-end: admin draft workflow, filter tabs, PDF upload & viewer,
     await weekSelect.selectOption(studioWeek.id, { timeout: 10000 });
     await lessonSelect.selectOption(firstStudioLesson.id, { timeout: 10000 });
     for (const language of ['en', 'te']) {
-      await tutor.getByRole('button', { name: language.toUpperCase(), exact: true }).click();
+      await tutor.getByRole('combobox', { name: 'Tutor language' }).selectOption(language);
       await tutor.getByRole('textbox', { name: 'Tutor question' }).fill('Explain gradient descent');
       const sent = page.waitForRequest(request => request.url().endsWith('/api/tutor/ask') && request.method() === 'POST');
       const received = page.waitForResponse(response => response.url().endsWith('/api/tutor/ask') && response.request().method() === 'POST');
@@ -651,7 +652,8 @@ test('studio end-to-end: admin draft workflow, filter tabs, PDF upload & viewer,
       expect((await sent).postDataJSON()).toMatchObject({ courseId: createdCourseId, weekId: studioWeek.id, lessonId: firstStudioLesson.id, language });
       const response = await received;
       expect(response.ok()).toBe(true);
-      expect(await response.json()).toMatchObject({ needsContext: false, context: { courseId: createdCourseId, weekId: studioWeek.id, lessonId: firstStudioLesson.id } });
+      const events = (await response.text()).split('\n').filter(line => line.startsWith('data: ')).map(line => JSON.parse(line.slice(6)));
+      expect(events.at(-1)?.reply).toMatchObject({ needsContext: false, context: { courseId: createdCourseId, weekId: studioWeek.id, lessonId: firstStudioLesson.id } });
       await expect(tutor.getByRole('button', { name: 'New chat' })).toBeEnabled();
     }
     await courseSelect.selectOption(secondTutorCourseId);

@@ -124,7 +124,7 @@ test('tutor voice playback follows message language, controls, scope, and browse
       window.tutorSpeechMock.refreshVoices();
     });
 
-    await page.getByRole('button', { name: 'TE', exact: true }).click();
+    await page.getByRole('combobox', { name: 'Tutor language' }).selectOption('te');
     await englishPlayer.getByLabel('English voice', { exact: true }).selectOption('en-GB');
     await englishPlayer.getByLabel('Playback speed').selectOption('0.75');
     await englishPlayer.getByRole('button', { name: 'Play', exact: true }).click();
@@ -248,9 +248,10 @@ test('teacher voices preview, retry, play mixed segments in order and release au
     await expect(page).toHaveURL(/\/app$/);
     await page.getByRole('link', { name: 'AI Tutor', exact: true }).click();
     const voice = page.getByRole('region', { name: 'Voice explanation' });
-    await expect(voice).toContainText('Telugu Male · Tarun');
     expect(requests).toHaveLength(0);
     await page.getByText('Voice settings', { exact: true }).click();
+    await page.getByRole('combobox', { name: 'Voice source' }).selectOption('teacher');
+    await expect(voice).toContainText('Telugu Male · Tarun');
     const voiceSelect = page.getByRole('combobox', { name: 'Teacher voice' });
     await voiceSelect.selectOption('simran_en_edtech');
     await page.getByRole('button', { name: 'Preview voice' }).click();

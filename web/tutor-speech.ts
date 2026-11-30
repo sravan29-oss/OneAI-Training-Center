@@ -12,7 +12,7 @@ type Preferences = {
   enabled: boolean; rate: SpeechRate; voices: Partial<Record<SpeechLanguage, string>>;
   source: 'teacher' | 'browser'; teacher: Partial<Record<SpeechLanguage, TeacherVoice['id']>>;
 };
-const defaults: Preferences = { enabled: true, rate: 1, voices: {}, source: 'teacher', teacher: {} };
+const defaults: Preferences = { enabled: true, rate: 1, voices: {}, source: 'browser', teacher: {} };
 
 function readPreferences(): Preferences {
   try {
@@ -21,7 +21,7 @@ function readPreferences(): Preferences {
       enabled: saved.enabled !== false,
       rate: speechRates.includes(saved.rate) ? saved.rate : 1,
       voices: { en: typeof saved.voices?.en === 'string' ? saved.voices.en : undefined, te: typeof saved.voices?.te === 'string' ? saved.voices.te : undefined },
-      source: saved.source === 'browser' ? 'browser' : 'teacher',
+      source: saved.source === 'teacher' && saved.teacherOptIn === true ? 'teacher' : 'browser',
       teacher: saved.teacher && typeof saved.teacher === 'object' ? saved.teacher : {},
     };
   } catch {
@@ -138,8 +138,7 @@ export type Playback = {
 type Session = {
   id: string;
   speech: SpeechSynthesis;
-  voice: SpeechSynthesisVoice;
-  chunks: string[];
+  chunks: { text: string; voice: SpeechSynthesisVoice }[];
   total: number;
   chunk: number;
   spoken: number;
@@ -163,7 +162,7 @@ export function useTutorSpeech(scope: string) {
   const teacherAvailable = Boolean(catalog.data?.configured && typeof Audio === 'function'
     && teacherVoices.some(voice => voice.language === 'en-IN')
     && teacherVoices.some(voice => voice.language === 'te-IN'));
-  const useTeacher = teacherAvailable && (preferences.source === 'teacher' || !supported);
+  const useTeacher = teacherAvailable && preferences.source === 'teacher';
   const cloud = useTutorCloudVoice(scope, preferences.rate);
   const session = useRef<Session>();
   const rate = useRef(preferences.rate);
@@ -205,7 +204,7 @@ export function useTutorSpeech(scope: string) {
   }, [scope, stop, cancel]);
 
   useEffect(() => {
-    try { localStorage.setItem(preferenceKey, JSON.stringify(preferences)); } catch {}
+    try { localStorage.setItem(preferenceKey, JSON.stringify({ ...preferences, teacherOptIn: preferences.source === 'teacher' })); } catch {}
   }, [preferences]);
 
   function matchingVoices(language: SpeechLanguage, candidates = voices) {
@@ -236,11 +235,11 @@ export function useTutorSpeech(scope: string) {
   }
 
   function speak(current: Session) {
-    const text = current.chunks[current.chunk];
+    const { text, voice } = current.chunks[current.chunk];
     const offset = current.position;
     const utterance = new SpeechSynthesisUtterance(text.slice(offset));
-    utterance.lang = current.voice.lang;
-    utterance.voice = current.voice;
+    utterance.lang = voice.lang;
+    utterance.voice = voice;
     utterance.rate = rate.current;
     current.utterance = utterance;
     const baseTime = current.elapsed;
@@ -313,14 +312,23 @@ export function useTutorSpeech(scope: string) {
     const synth = window.speechSynthesis;
     const available = synth.getVoices();
     setVoices(available);
-    const compatible = matchingVoices(language, available);
-    const voice = compatible.find(item => item.voiceURI === preferences.voices[language])
-      ?? compatible.find(item => item.default) ?? compatible[0];
-    const chunks = speechChunks(text, language);
-    if (!voice || !chunks.length) return;
+    const voiceFor = (locale: SpeechLanguage) => {
+      const compatible = matchingVoices(locale, available);
+      return compatible.find(voice => voice.voiceURI === preferences.voices[locale])
+        ?? compatible.find(voice => voice.lang.toLowerCase() === locale + '-in')
+        ?? compatible.find(voice => voice.default) ?? compatible[0];
+    };
+    const primary = voiceFor(language);
+    const mixed = /\p{Script=Telugu}/u.test(text) && !!voiceFor('te') && !!voiceFor('en');
+    const segments = mixed ? teacherSegments(text, language) : [{ text, language }];
+    const chunks = segments.flatMap(segment => {
+      const voice = voiceFor(segment.language) ?? primary;
+      return voice ? speechChunks(segment.text, segment.language).map(text => ({ text, voice })) : [];
+    });
+    if (!chunks.length) return;
     stopCurrent?.();
     const current: Session = {
-      id, speech: synth, voice, chunks, total: chunks.reduce((total, chunk) => total + chunk.length, 0),
+      id, speech: synth, chunks, total: chunks.reduce((total, chunk) => total + chunk.text.length, 0),
       chunk: 0, spoken: 0, position: 0, elapsed: 0, reportedTime: false, paused: false,
     };
     session.current = current;

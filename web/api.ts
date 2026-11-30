@@ -383,7 +383,7 @@ export function restoreSession(force = false): Promise<RestoreOutcome> {
   }
   return bootstrapPromise;
 }
-async function authenticatedResponse(path: string, options?: RequestInit) {
+export async function authenticatedResponse(path: string, options?: RequestInit) {
   const sentToken = accessToken;
   const sentIdentity = accessIdentity;
   const changesCookie = ['/auth/login', '/auth/register', '/auth/logout'].includes(path);

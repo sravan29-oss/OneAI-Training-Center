@@ -19,7 +19,7 @@ const pace = 0.95;
 const sarvam: VoiceProvider = {
   name: 'Sarvam AI',
   model: 'bulbul:v4-flash',
-  configured: () => Boolean(process.env.SARVAM_API_KEY?.trim()),
+  configured: () => process.env.SARVAM_TTS_ENABLED === 'true' && Boolean(process.env.SARVAM_API_KEY?.trim()),
   async generate(voice, text) {
     const key = process.env.SARVAM_API_KEY?.trim();
     ensure(key, 503, 'Teacher voice is not configured. Use your browser voice or read the explanation.');
