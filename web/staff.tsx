@@ -294,10 +294,25 @@ function ManageCertificates() {
   const [error, setError] = useState('');
   return <><Heading title="Certificate management" description="Review issued certificates and manage verification status." /><Feedback action={action} /><Status error={error} /><Data query={query}>{items => items.length ? <div className="stack">{items.map(item => <article className="card" key={item.id}><h2>{item.studentName}</h2><p>{item.courseTitle} · {formatDate(item.issuedAt)}</p><div className="actions">{!item.revokedAt && <><Link to={'/verify/' + item.id}>Verify</Link><button className="button secondary" onClick={() => void download('/learning/certificates/' + item.id + '/pdf', 'certificate-' + item.id + '.pdf').catch(failure => setError(failure.message))}>Download PDF</button></>}<button className="button secondary" onClick={() => { if (window.confirm(item.revokedAt ? 'Restore this certificate?' : 'Revoke this certificate?')) action.run({ path: '/staff/certificates/' + item.id, method: 'PATCH', data: { revoked: !item.revokedAt } }); }}>{item.revokedAt ? 'Restore' : 'Revoke'}</button></div></article>)}</div> : <Empty>No certificates have been issued.</Empty>}</Data></>;
 }
+function TeacherVoiceDiagnostics() {
+  const query = useData<import('../shared/tutor-voice').TeacherVoiceUsage>('/tutor/voice/usage', true, 30_000);
+  const number = new Intl.NumberFormat('en-IN');
+  const money = new Intl.NumberFormat('en-IN', { style: 'currency', currency: 'INR' });
+  return <section className="card spaced">
+    <h2>Teacher voice usage</h2>
+    <Data query={query}>{usage => <div className="stack">
+      <p><strong>{usage.provider} · {usage.model}</strong> · {usage.configured ? 'Key configured' : 'Key missing'}</p>
+      <p>{number.format(usage.characters)} of {number.format(usage.dailyLimit)} characters reserved on {usage.day} (IST).</p>
+      <p>Estimated cost {money.format(usage.estimatedInr)} at {money.format(usage.pricePerThousand)} per 1,000 characters before credits and tax.</p>
+      <small>Each student can reserve up to {number.format(usage.userDailyLimit)} characters per day. Cached playback uses no additional character allowance.</small>
+    </div>}</Data>
+  </section>;
+}
+
 function SettingsPage() {
   const settings = useData<{ key: string; value: string }[]>('/staff/settings');
   const messages = useData<{ id: string; name: string; email: string; body: string; createdAt: string }[]>('/staff/contacts');
   const audit = useData<{ id: string; actor: { name: string }; action: string; target: string; createdAt: string }[]>('/staff/audit');
   const action = useAction();
-  return <><Heading title="System settings" description="Set certificate eligibility and review messages and account activity." /><Data query={settings}>{items => <Form title="Certificate attendance requirement" action={action} path="/staff/settings/certificateAttendancePercent" method="PUT" build={data => ({ value: Number(data.get('value')) })}><label>Minimum recorded attendance (%)<input name="value" type="number" required min={0} max={100} defaultValue={items.find(item => item.key === 'certificateAttendancePercent')?.value ?? '0'} /><small>Use 0 to disable the attendance threshold.</small></label></Form>}</Data><h2 className="spaced">Contact messages</h2><Data query={messages}>{items => items.length ? <div className="stack">{items.map(item => <article className="card" key={item.id}><strong>{item.name} · {item.email}</strong><p>{item.body}</p><small>{formatDate(item.createdAt)}</small></article>)}</div> : <Empty>No contact messages.</Empty>}</Data><h2 className="spaced">Audit log</h2><Data query={audit}>{items => items.length ? <div className="card list">{items.map(item => <div className="list-row" key={item.id}><div><strong>{item.action}</strong><small>{item.actor.name} · {item.target}</small></div><span>{formatDate(item.createdAt)}</span></div>)}</div> : <Empty>No audited actions yet.</Empty>}</Data></>;
+  return <><Heading title="System settings" description="Set certificate eligibility and review messages and account activity." /><Data query={settings}>{items => <Form title="Certificate attendance requirement" action={action} path="/staff/settings/certificateAttendancePercent" method="PUT" build={data => ({ value: Number(data.get('value')) })}><label>Minimum recorded attendance (%)<input name="value" type="number" required min={0} max={100} defaultValue={items.find(item => item.key === 'certificateAttendancePercent')?.value ?? '0'} /><small>Use 0 to disable the attendance threshold.</small></label></Form>}</Data><TeacherVoiceDiagnostics /><h2 className="spaced">Contact messages</h2><Data query={messages}>{items => items.length ? <div className="stack">{items.map(item => <article className="card" key={item.id}><strong>{item.name} · {item.email}</strong><p>{item.body}</p><small>{formatDate(item.createdAt)}</small></article>)}</div> : <Empty>No contact messages.</Empty>}</Data><h2 className="spaced">Audit log</h2><Data query={audit}>{items => items.length ? <div className="card list">{items.map(item => <div className="list-row" key={item.id}><div><strong>{item.action}</strong><small>{item.actor.name} · {item.target}</small></div><span>{formatDate(item.createdAt)}</span></div>)}</div> : <Empty>No audited actions yet.</Empty>}</Data></>;
 }

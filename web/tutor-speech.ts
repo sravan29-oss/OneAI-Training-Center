@@ -1,12 +1,18 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { teacherSegmentLimit, type TeacherVoice, type TeacherVoiceStatus } from '../shared/tutor-voice';
+import { useData } from './api';
+import { useTutorCloudVoice } from './tutor-cloud-voice';
 
 export type SpeechLanguage = 'en' | 'te';
 export const speechRates = [.75, 1, 1.25, 1.5, 2] as const;
 export type SpeechRate = typeof speechRates[number];
 
 const preferenceKey = 'one-tutor-voice';
-type Preferences = { enabled: boolean; rate: SpeechRate; voices: Partial<Record<SpeechLanguage, string>> };
-const defaults: Preferences = { enabled: true, rate: 1, voices: {} };
+type Preferences = {
+  enabled: boolean; rate: SpeechRate; voices: Partial<Record<SpeechLanguage, string>>;
+  source: 'teacher' | 'browser'; teacher: Partial<Record<SpeechLanguage, TeacherVoice['id']>>;
+};
+const defaults: Preferences = { enabled: true, rate: 1, voices: {}, source: 'teacher', teacher: {} };
 
 function readPreferences(): Preferences {
   try {
@@ -15,6 +21,8 @@ function readPreferences(): Preferences {
       enabled: saved.enabled !== false,
       rate: speechRates.includes(saved.rate) ? saved.rate : 1,
       voices: { en: typeof saved.voices?.en === 'string' ? saved.voices.en : undefined, te: typeof saved.voices?.te === 'string' ? saved.voices.te : undefined },
+      source: saved.source === 'browser' ? 'browser' : 'teacher',
+      teacher: saved.teacher && typeof saved.teacher === 'object' ? saved.teacher : {},
     };
   } catch {
     return defaults;
@@ -97,7 +105,29 @@ export function speechChunks(text: string, language: SpeechLanguage, limit = 175
   return chunks;
 }
 
-type Playback = {
+const latinWord = "\\p{Script=Latin}[\\p{Script=Latin}\\p{Number}'’–-]*";
+const englishPhrase = new RegExp(`(?:${latinWord}\\s+){2,}${latinWord}[,.!?;:]?`, 'gu');
+
+export function teacherSegments(text: string, language: SpeechLanguage) {
+  return speechChunks(text, language, teacherSegmentLimit).flatMap(sentence => {
+    if (!/\p{Script=Telugu}/u.test(sentence)) return [{ text: sentence, language: speechLanguage(sentence, language) ?? language }];
+
+    const parts: { text: string; language: SpeechLanguage }[] = [];
+    let position = 0;
+    for (const match of sentence.matchAll(englishPhrase)) {
+      const prefix = sentence.slice(position, match.index).trim();
+      if (/[\p{Letter}\p{Number}]/u.test(prefix)) parts.push({ text: prefix, language: 'te' });
+      parts.push({ text: match[0], language: 'en' });
+      position = match.index + match[0].length;
+    }
+    const suffix = sentence.slice(position).trim();
+    if (suffix && parts.length && !/[\p{Letter}\p{Number}]/u.test(suffix)) parts[parts.length - 1].text += suffix;
+    else if (suffix) parts.push({ text: suffix, language: 'te' });
+    return parts;
+  });
+}
+
+export type Playback = {
   id: string;
   phase: 'starting' | 'playing' | 'paused' | 'finished' | 'error';
   percent: number;
@@ -127,9 +157,16 @@ export function useTutorSpeech(scope: string) {
   const [preferences, setPreferences] = useState(readPreferences);
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [playback, setPlayback] = useState<Playback | null>(null);
+  const catalog = useData<TeacherVoiceStatus>('/tutor/voice');
+  const teacherVoices = catalog.data?.voices ?? [];
+  const supported = typeof window !== 'undefined' && !!window.speechSynthesis && typeof window.SpeechSynthesisUtterance === 'function';
+  const teacherAvailable = Boolean(catalog.data?.configured && typeof Audio === 'function'
+    && teacherVoices.some(voice => voice.language === 'en-IN')
+    && teacherVoices.some(voice => voice.language === 'te-IN'));
+  const useTeacher = teacherAvailable && (preferences.source === 'teacher' || !supported);
+  const cloud = useTutorCloudVoice(scope, preferences.rate);
   const session = useRef<Session>();
   const rate = useRef(preferences.rate);
-  const supported = typeof window !== 'undefined' && !!window.speechSynthesis && typeof window.SpeechSynthesisUtterance === 'function';
 
   const cancel = useCallback(() => {
     const current = session.current;
@@ -142,6 +179,12 @@ export function useTutorSpeech(scope: string) {
     cancel();
     setPlayback(null);
   }, [cancel]);
+  const stopCloud = cloud.stop;
+
+  useEffect(() => {
+    stop();
+    stopCloud();
+  }, [useTeacher, stop, stopCloud]);
 
   useEffect(() => {
     if (!supported) return;
@@ -171,6 +214,7 @@ export function useTutorSpeech(scope: string) {
 
   function updateSpeed(value: SpeechRate) {
     rate.current = value;
+    cloud.setRate(value);
     setPreferences(previous => ({ ...previous, rate: value }));
   }
 
@@ -179,7 +223,7 @@ export function useTutorSpeech(scope: string) {
   }
 
   function enable(enabled: boolean) {
-    if (!enabled) stop();
+    if (!enabled) stopAll();
     setPreferences(previous => ({ ...previous, enabled }));
   }
 
@@ -257,7 +301,15 @@ export function useTutorSpeech(scope: string) {
   }
 
   function play(id: string, text: string, language: SpeechLanguage) {
-    if (!supported || !preferences.enabled) return;
+    if (!preferences.enabled) return;
+    if (useTeacher) {
+      stopCurrent?.();
+      stop();
+      cloud.read(id, teacherSegments(text, language), teacherVoiceFor);
+      return;
+    }
+    if (!supported) return;
+    cloud.stop();
     const synth = window.speechSynthesis;
     const available = synth.getVoices();
     setVoices(available);
@@ -294,7 +346,39 @@ export function useTutorSpeech(scope: string) {
     else speak(current);
   }
 
-  return { preferences, supported, voices, playback, matchingVoices, updateSpeed, selectVoice, enable, play, pause, resume, stop };
+  function teacherVoiceFor(language: SpeechLanguage) {
+    const candidates = teacherVoices.filter(voice => voice.language === language + '-IN');
+    return candidates.find(voice => voice.id === preferences.teacher[language]) ?? candidates[0];
+  }
+
+  function setTeacherVoice(language: SpeechLanguage, id: TeacherVoice['id']) {
+    stopAll();
+    setPreferences(previous => ({ ...previous, teacher: { ...previous.teacher, [language]: id } }));
+  }
+
+  function preview(voice: TeacherVoice) {
+    stopCurrent?.();
+    stop();
+    cloud.preview(voice);
+  }
+
+  function stopAll() {
+    stop();
+    cloud.stop();
+  }
+
+  function selectSource(source: Preferences['source']) {
+    stopAll();
+    setPreferences(previous => ({ ...previous, source }));
+  }
+
+  return {
+    preferences, supported: supported || useTeacher, browserSupported: supported,
+    voices, playback: cloud.playback ?? playback, teacherAvailable, teacherVoices, useTeacher,
+    teacherVoiceFor, preview, setTeacherVoice, selectSource,
+    matchingVoices, updateSpeed, selectVoice, enable, play,
+    pause: cloud.playback ? cloud.pause : pause, resume: cloud.playback ? cloud.resume : resume, stop: stopAll,
+  };
 }
 
 export type TutorSpeech = ReturnType<typeof useTutorSpeech>;

@@ -29,6 +29,17 @@
 .tutor-voice-settings summary { cursor: pointer; min-height: 44px; align-content: center; color: #264571; font-weight: 700; }
 .tutor-voice-settings label { display: flex; align-items: center; gap: 8px; min-height: 44px; }
 .tutor-voice-settings input { width: auto; }
+.tutor-voice-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid #cddbf2;
+  border-radius: 12px;
+  background: #f4f8ff;
+}
+.tutor-voice-options > label { display: grid; min-width: 0; gap: 6px; }
+.tutor-voice-options .actions, .tutor-voice-options > small { grid-column: 1 / -1; }
 .tutor-voice-wave { display: inline-flex; align-items: center; gap: 3px; height: 14px; }
 .tutor-voice-wave i { width: 2px; height: 10px; border-radius: 2px; background: #315bff; animation: tutor-voice-wave .8s ease-in-out infinite alternate; }
 .tutor-voice-wave i:nth-child(2) { animation-delay: -.4s; }

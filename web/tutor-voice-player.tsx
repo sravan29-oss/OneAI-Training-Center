@@ -25,6 +25,7 @@ export function TutorVoiceReply({ id, content, language, speech }: {
   }, [content, language]);
   const spokenLanguage = text ? speechLanguage(text, language) : null;
   const compatibleVoices = spokenLanguage ? speech.matchingVoices(spokenLanguage) : [];
+  const teacher = spokenLanguage && speech.useTeacher ? speech.teacherVoiceFor(spokenLanguage) : null;
   const selectedVoice = spokenLanguage ? speech.preferences.voices[spokenLanguage] ?? '' : '';
   const playback = speech.playback?.id === id ? speech.playback : null;
   const phase = playback?.phase;
@@ -33,10 +34,11 @@ export function TutorVoiceReply({ id, content, language, speech }: {
   const unavailable = !speech.supported ? 'Voice playback is unavailable in this browser.'
     : !text ? 'This response has no text to read aloud.'
     : !spokenLanguage ? 'This response needs an English or Telugu voice explanation.'
-    : !compatibleVoices.length && speech.voices.length ? `No ${languageNames[spokenLanguage]} voice is available on this device.` : '';
-  const status = playback?.error || unavailable || (phase === 'starting' ? 'Starting playback…'
+    : !teacher && !compatibleVoices.length && speech.voices.length ? `No ${languageNames[spokenLanguage]} voice is available on this device.` : '';
+  const loading = Boolean(teacher && phase === 'starting');
+  const status = playback?.error || unavailable || (phase === 'starting' ? (teacher ? 'Loading teacher audio…' : 'Starting playback…')
     : phase === 'playing' ? 'Playing' : phase === 'paused' ? 'Paused'
-    : phase === 'finished' ? 'Finished' : !speech.voices.length ? 'Browser voices are loading or unavailable.' : '');
+    : phase === 'finished' ? 'Finished' : !teacher && !speech.voices.length ? 'Browser voices are loading or unavailable.' : '');
 
   return <>
     <div ref={explanation}><Explanation content={content} language={language} /></div>
@@ -44,14 +46,14 @@ export function TutorVoiceReply({ id, content, language, speech }: {
       <div className="tutor-voice-heading">
         <Volume2 size={17} aria-hidden="true" />
         <strong>Voice explanation</strong>
-        {spokenLanguage && <span>{languageNames[spokenLanguage]} voice</span>}
+        {spokenLanguage && <span>{teacher?.label ?? languageNames[spokenLanguage] + ' voice'}</span>}
         {phase === 'playing' && <span className="tutor-voice-wave" aria-hidden="true"><i /><i /><i /></span>}
       </div>
       <div className="tutor-voice-controls">
         <button
           type="button"
           className="button secondary"
-          disabled={Boolean(unavailable)}
+          disabled={Boolean(unavailable) || loading}
           onClick={() => {
             if (playing) speech.pause();
             else if (paused) speech.resume();
@@ -59,7 +61,7 @@ export function TutorVoiceReply({ id, content, language, speech }: {
           }}
         >
           {playing ? <Pause size={15} aria-hidden="true" /> : <Play size={15} aria-hidden="true" />}
-          {playing ? 'Pause' : paused ? 'Resume' : 'Play'}
+          {loading ? 'Loading…' : playing ? 'Pause' : paused ? 'Resume' : teacher && phase === 'error' ? 'Retry' : 'Play'}
         </button>
         <button type="button" className="button secondary" disabled={!playing && !paused} onClick={speech.stop}>
           <Square size={14} aria-hidden="true" /> Stop
@@ -68,7 +70,7 @@ export function TutorVoiceReply({ id, content, language, speech }: {
           {speechRates.map(rate => <option key={rate} value={rate}>{Number.isInteger(rate) ? rate.toFixed(1) : rate}×</option>)}
         </select>
       </div>
-      {spokenLanguage && compatibleVoices.length > 1 && (
+      {!teacher && spokenLanguage && compatibleVoices.length > 1 && (
         <select className="tutor-voice-choice" aria-label={languageNames[spokenLanguage] + ' voice'} disabled={playing || paused} value={compatibleVoices.some(voice => voice.voiceURI === selectedVoice) ? selectedVoice : ''} onChange={event => speech.selectVoice(spokenLanguage, event.target.value)}>
           <option value="">Default {languageNames[spokenLanguage]} voice</option>
           {compatibleVoices.map(voice => <option key={voice.voiceURI} value={voice.voiceURI}>{voice.name}</option>)}
@@ -81,4 +83,49 @@ export function TutorVoiceReply({ id, content, language, speech }: {
       {status && <small role="status" className="tutor-voice-status">{status}</small>}
     </section>}
   </>;
+}
+
+export function TutorVoiceSettings({ speech }: { speech: TutorSpeech }) {
+  const [previewLanguage, setPreviewLanguage] = useState<SpeechLanguage>('en');
+  const preview = speech.playback?.id.startsWith('preview:') ? speech.playback : null;
+  if (!speech.browserSupported && !speech.teacherAvailable) return null;
+
+  const options = speech.teacherVoices.filter(voice => voice.language === previewLanguage + '-IN');
+  const selected = speech.teacherAvailable ? speech.teacherVoiceFor(previewLanguage) : undefined;
+  function previewVoice() {
+    if (selected) speech.preview(selected);
+  }
+
+  return <details className="tutor-voice-settings">
+    <summary>Voice settings</summary>
+    <label><input type="checkbox" checked={speech.preferences.enabled} onChange={event => speech.enable(event.target.checked)} /> Enable voice explanations</label>
+    {speech.teacherAvailable && speech.preferences.enabled && <div className="tutor-voice-options">
+      <label>Voice source
+        <select value={speech.useTeacher ? 'teacher' : 'browser'} onChange={event => speech.selectSource(event.target.value === 'browser' ? 'browser' : 'teacher')}>
+          <option value="teacher">Indian teacher voices</option>
+          {speech.browserSupported && <option value="browser">Browser voices</option>}
+        </select>
+      </label>
+      {speech.useTeacher && <>
+        <label>Voice language
+          <select value={previewLanguage} onChange={event => setPreviewLanguage(event.target.value === 'te' ? 'te' : 'en')}>
+            <option value="en">Indian English</option><option value="te">Telugu</option>
+          </select>
+        </label>
+        <label>Teacher voice
+          <select value={selected?.id ?? ''} onChange={event => {
+            const voice = options.find(voice => voice.id === event.target.value);
+            if (voice) speech.setTeacherVoice(previewLanguage, voice.id);
+          }}>
+            {options.map(voice => <option key={voice.id} value={voice.id}>{voice.label}</option>)}
+          </select>
+        </label>
+        <div className="actions">
+          <button type="button" className="button secondary" disabled={!selected || preview?.phase === 'starting'} onClick={preview?.phase === 'paused' ? speech.resume : previewVoice}>{preview?.phase === 'paused' ? 'Resume preview' : 'Preview voice'}</button>
+          {preview && ['starting', 'playing', 'paused'].includes(preview.phase) && <button type="button" className="button secondary" onClick={speech.stop}>Stop preview</button>}
+        </div>
+        {preview && <small role="status">{preview.error ?? (preview.phase === 'starting' ? 'Loading preview…' : preview.phase === 'playing' ? 'Playing preview' : 'Preview finished')}</small>}
+      </>}
+    </div>}
+  </details>;
 }

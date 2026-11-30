@@ -3,6 +3,7 @@ import 'dotenv/config';
 import { expect, test } from '@playwright/test';
 import { PrismaClient } from '@prisma/client';
 import { PrismaPg } from '@prisma/adapter-pg';
+import { teacherVoices, type TeacherVoiceRequest } from '../../shared/tutor-voice';
 
 type SpeechMock = {
   languages: string[];
@@ -15,7 +16,10 @@ type SpeechMock = {
 };
 
 declare global {
-  interface Window { tutorSpeechMock: SpeechMock }
+  interface Window {
+    tutorSpeechMock: SpeechMock;
+    teacherAudioMock: { events: string[]; finish: () => void; speed: () => number | undefined };
+  }
 }
 
 test.use({ actionTimeout: 8000 });
@@ -185,6 +189,100 @@ test('tutor voice playback follows message language, controls, scope, and browse
     await expect(page).toHaveURL(/\/$/);
     await expect.poll(() => page.evaluate(() => window.tutorSpeechMock.events.length)).toBe(beforeLogout + 1);
     expect(errors).toEqual([]);
+  } finally {
+    await db.user.deleteMany({ where: { email } });
+    await db.$disconnect();
+  }
+});
+
+test('teacher voices preview, retry, play mixed segments in order and release audio on navigation', async ({ page }) => {
+  test.setTimeout(60_000);
+  const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });
+  const email = 'teacher-voice-' + randomBytes(8).toString('hex') + '@example.invalid';
+  const requests: TeacherVoiceRequest[] = [];
+  let networkFailure = false;
+  await page.addInitScript(() => {
+    class Media {
+      currentTime = 0;
+      duration = 4;
+      paused = true;
+      playbackRate = 1;
+      src = '';
+      onplaying?: () => void;
+      onended?: () => void;
+      constructor() { current = this; }
+      async play() { this.paused = false; events.push('play'); this.onplaying?.(); }
+      pause() { this.paused = true; events.push('pause'); }
+      removeAttribute() { this.src = ''; }
+      load() { events.push('release'); }
+    }
+    let current: Media | undefined;
+    const events: string[] = [];
+    window.Audio = Media as unknown as typeof Audio;
+    window.teacherAudioMock = {
+      events, speed: () => current?.playbackRate,
+      finish: () => { if (current) { current.currentTime = current.duration; current.onended?.(); } },
+    };
+  });
+  await page.route('**/api/learning/courses', route => route.fulfill({ json: [{ id: 'teacher-course', title: 'Teacher course', modules: [], enrollment: {}, published: true }] }));
+  await page.route('**/api/tutor/threads?*', route => route.fulfill({ json: [{
+    id: 'teacher-thread', title: 'Teacher thread', language: 'te', updatedAt: new Date().toISOString(),
+    messages: [{
+      id: 'teacher-answer', role: 'assistant', language: 'te', text: 'ఉదాహరణకు, a language model predicts tokens. డేటా ముఖ్యం.',
+      citations: [{ source: 'Instructor notes', kind: 'teaching_file' }],
+    }],
+  }] }));
+  await page.route('**/api/tutor/voice', route => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: { configured: true, provider: 'Sarvam AI', model: 'bulbul:v4-flash', voices: teacherVoices } });
+    requests.push(route.request().postDataJSON());
+    if (networkFailure) return route.abort('failed');
+    return route.fulfill({ contentType: 'audio/mpeg', body: Buffer.from([0xff, 0xf3, 0xc4, 0xc4, 0]) });
+  });
+
+  try {
+    await page.goto('/register');
+    await page.getByLabel('Full name').fill('Teacher Voice Learner');
+    await page.getByLabel('Email address').fill(email);
+    await page.getByLabel('Password', { exact: true }).fill(randomBytes(4).toString('hex'));
+    await page.getByRole('button', { name: 'Create account' }).click();
+    await expect(page).toHaveURL(/\/app$/);
+    await page.getByRole('link', { name: 'AI Tutor', exact: true }).click();
+    const voice = page.getByRole('region', { name: 'Voice explanation' });
+    await expect(voice).toContainText('Telugu Male · Tarun');
+    expect(requests).toHaveLength(0);
+    await page.getByText('Voice settings', { exact: true }).click();
+    const voiceSelect = page.getByRole('combobox', { name: 'Teacher voice' });
+    await voiceSelect.selectOption('simran_en_edtech');
+    await page.getByRole('button', { name: 'Preview voice' }).click();
+    await expect(page.getByRole('button', { name: 'Stop preview' })).toBeVisible();
+    await expect.poll(() => requests[0]).toEqual({ kind: 'preview', voiceId: 'simran_en_edtech' });
+    await page.getByRole('button', { name: 'Stop preview' }).click();
+    await page.getByRole('combobox', { name: 'Voice language' }).selectOption('te');
+    await voiceSelect.selectOption('kavitha_te_narration');
+    await page.getByText('Voice settings', { exact: true }).click();
+    await expect(voice).toContainText('Telugu Female · Kavitha');
+    await expect(page.getByText('Instructor notes', { exact: true })).toBeVisible();
+
+    networkFailure = true;
+    await voice.getByRole('button', { name: 'Play', exact: true }).click();
+    await expect(voice.getByRole('button', { name: 'Retry' })).toBeVisible();
+    networkFailure = false;
+    await voice.getByRole('button', { name: 'Retry' }).click();
+    await expect(voice.getByRole('button', { name: 'Pause' })).toBeVisible();
+    expect(requests[2]).toMatchObject({ text: 'ఉదాహరణకు,', language: 'te-IN', voiceId: 'kavitha_te_narration' });
+    await voice.getByRole('button', { name: 'Pause' }).click();
+    await expect(voice.getByRole('button', { name: 'Resume' })).toBeVisible();
+    await voice.getByLabel('Playback speed').selectOption('1.5');
+    expect(await page.evaluate(() => window.teacherAudioMock.speed())).toBe(1.5);
+    await voice.getByRole('button', { name: 'Resume' }).click();
+    await page.evaluate(() => window.teacherAudioMock.finish());
+    await expect.poll(() => requests[3]).toMatchObject({ text: 'a language model predicts tokens.', language: 'en-IN', voiceId: 'simran_en_edtech' });
+    await expect(voice.getByRole('button', { name: 'Pause' })).toBeVisible();
+    await page.setViewportSize({ width: 360, height: 800 });
+    await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(360);
+    await page.getByRole('button', { name: 'Open navigation', exact: true }).click();
+    await page.getByRole('link', { name: 'Overview', exact: true }).click();
+    await expect.poll(() => page.evaluate(() => window.teacherAudioMock.events.at(-1))).toBe('release');
   } finally {
     await db.user.deleteMany({ where: { email } });
     await db.$disconnect();

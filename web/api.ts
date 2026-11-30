@@ -236,7 +236,7 @@ export type CourseResourceItem = {
   lesson?: { id: string; day: number; title: string; module: { position: number; title: string } } | null;
 };
 
-export const apiBase = import.meta.env.VITE_API_URL?.replace(/\/$/, '') ?? '';
+export const apiBase = import.meta.env?.VITE_API_URL?.replace(/\/$/, '') ?? '';
 export const resolveApiUrl = (url: string) => (url.startsWith('/api') ? apiBase + url : url);
 export const portalRoleHintKey = 'one-portal-role';
 let accessToken = '';
@@ -403,8 +403,8 @@ export async function api<T>(path: string, options?: RequestInit): Promise<T> {
 export const send = <T,>(path: string, method: string, data?: unknown) =>
   api<T>(path, { method, body: data instanceof FormData ? data : data === undefined ? undefined : JSON.stringify(data) });
 
-export async function authenticatedBlob(path: string): Promise<Blob> {
-  return (await authenticatedResponse(path)).blob();
+export async function authenticatedBlob(path: string, options?: RequestInit): Promise<Blob> {
+  return (await authenticatedResponse(path, options)).blob();
 }
 
 export async function uploadWithProgress<T>(path: string, data: FormData, onProgress?: (percent: number) => void, retried = false): Promise<T> {

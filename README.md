@@ -79,11 +79,18 @@ Deploy the same Git commit to both services. Render applies Prisma migrations be
 | `ADMIN_EMAIL`, `ADMIN_PASSWORD` | Initial administrator only. Seeding does not change existing accounts. |
 | `TEACHING_S3_BUCKET`, `TEACHING_S3_ENDPOINT`, `AWS_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | Private object storage for file uploads |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | Optional tutor settings |
+| `SARVAM_API_KEY` | Optional backend-only key for Indian teacher voices |
+| `SARVAM_TTS_DAILY_CHAR_LIMIT`, `SARVAM_TTS_USER_DAILY_CHAR_LIMIT` | Optional daily generation limits. The defaults are 10,000 characters across the training center and 4,000 per student. |
+| `SARVAM_TTS_INR_PER_1000` | Optional cost estimate rate for admin diagnostics. The default is ₹2 per 1,000 characters. |
 
 On Vercel set `VITE_API_URL=https://oneai-training-center.onrender.com` with no `/api` suffix. The committed Vercel build command sets `VITE_SAME_ORIGIN_AUTH=1`. If using a dashboard build override, use `VITE_SAME_ORIGIN_AUTH=1 npm run build:web` and output directory `dist-web`. The `/api/auth/*` rewrite in `vercel.json` makes login, profile, refresh and logout use the site origin. Other API requests and uploads continue directly to Render. Users with an existing Render-domain cookie must sign in once after this change to receive a cookie on the Vercel domain.
 
 After deploy, check the Render `/api/health`, the Vercel `/api/auth/refresh?restore=1` POST response, and a portal reload. Access tokens renew automatically until the 30-day sign-in session ends. Student, faculty, and admin portals have separate refresh cookies. An assigned draft stays private until published. Revoking an enrollment keeps the enrollment and progress records. Assigning it again restores access if the course is published.
 
 In AI Tutor, students can select an enrolled course and leave Day & Lesson set to **Whole course**. The tutor uses published course material, searchable PDF text, and unlocked lessons. Scanned PDFs need searchable text for tutoring. Re-upload PDFs above 12 MB if they were uploaded before PDF text indexing was added.
+
+Set `SARVAM_API_KEY` in the backend environment to enable Bulbul V4 Flash teacher voices. Keep the key out of the frontend environment and Git. In **AI Tutor → Voice settings**, select an Indian English or Telugu voice, preview it, or choose **Browser voices**. The player reads the displayed reply in order and applies speed changes without generating the audio again.
+
+The authenticated `GET /api/tutor/voice` endpoint lists the configured voices. `POST /api/tutor/voice` generates one MP3 segment or a fixed preview. `GET /api/tutor/voice/usage` is restricted to administrators. Admins can see the daily totals in **System settings → Teacher voice usage**. Limits reset at midnight IST. The estimate counts characters reserved before calling the provider, so failed or timed-out requests can make it higher than the provider's actual bill. The private audio cache is bounded in memory and expires after one hour. [Sarvam pricing](https://docs.sarvam.ai/api/getting-started/pricing)
 
 Students can open a published course PDF in **My courses** and click **Finish PDF**. Completing all published course PDFs enables assessments that meet the existing lesson release rules. To set up a follow-on course, open it in Course Builder and select its prerequisite under **Release rules & enrollment → Unlock after finishing PDFs in**. Students need an enrollment in both courses.

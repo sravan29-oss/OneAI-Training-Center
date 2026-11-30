@@ -7,9 +7,11 @@ import { pathState } from './studio-access.js';
 import { sectionCategory, sectionsSchema } from '../shared/studio.js';
 import { generateTutorResponse, aiProviderStatus, type TutorEvidence } from './ai-provider.js';
 import { extractPdfText, readStoredFile } from './teaching-storage.js';
+import { tutorVoice } from './tutor-voice.js';
 
 export const tutor = Router();
 tutor.use(verifyLogin);
+tutor.use('/voice', tutorVoice);
 const student = roles('STUDENT');
 
 tutor.get('/status', route((_req, res) => {

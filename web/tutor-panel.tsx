@@ -12,7 +12,7 @@ import {
 } from './api';
 import { RichRenderer } from './rich-renderer';
 import { useTutorSpeech } from './tutor-speech';
-import { TutorVoiceReply } from './tutor-voice-player';
+import { TutorVoiceReply, TutorVoiceSettings } from './tutor-voice-player';
 import { Data, Empty, Status } from './ui';
 
 export type LessonContext = {
@@ -180,10 +180,7 @@ export function AiTutorPanel({
         </div>
       </div>
 
-      {speech.supported && <details className="tutor-voice-settings">
-        <summary>Voice settings</summary>
-        <label><input type="checkbox" checked={speech.preferences.enabled} onChange={event => speech.enable(event.target.checked)} /> Enable voice explanations</label>
-      </details>}
+      <TutorVoiceSettings speech={speech} />
 
       {currentLesson ? (
         <div className="tutor-context-chip">
