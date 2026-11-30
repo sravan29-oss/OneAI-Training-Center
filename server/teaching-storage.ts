@@ -55,13 +55,25 @@ function stripXmlText(xml: string) {
     .trim();
 }
 
-export async function extractPdfText(buffer: Buffer, first = 60) {
+export async function extractPdfText(buffer: Buffer, first = 40) {
+  if (buffer.length > 12 * 1024 * 1024) return '';
   const { PDFParse } = await import('pdf-parse');
   const reader = new PDFParse({ data: new Uint8Array(buffer), isEvalSupported: false });
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return (await reader.getText({ first })).text;
+    const parsed = await Promise.race([
+      reader.getText({ first }),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error('PDF text extraction timeout')), 12_000);
+      }),
+    ]);
+    return parsed.text;
+  } catch (err) {
+    if ((err as Error).message === 'PDF text extraction timeout') return '';
+    throw err;
   } finally {
-    await reader.destroy();
+    if (timer) clearTimeout(timer);
+    await reader.destroy().catch(() => {});
   }
 }
 

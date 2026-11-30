@@ -14,16 +14,17 @@ const rawConfig = z.object({
   TRUST_PROXY: z.coerce.number().int().min(0).default(0),
   NODE_ENV: z.string().optional(),
 }).parse(process.env);
-const parsedOrigins = rawConfig.WEB_ORIGIN.split(',').map(s => s.trim()).filter(Boolean);
+const parsedOrigins = rawConfig.WEB_ORIGIN.split(',').map(s => s.trim().replace(/\/$/, '')).filter(Boolean);
 for (const origin of parsedOrigins) z.string().url().parse(origin);
 export const allowedOrigins = new Set(parsedOrigins);
 export const config = { ...rawConfig, WEB_ORIGIN: parsedOrigins[0] };
 export function isAllowedOrigin(origin: string | undefined) {
   if (!origin) return true;
-  if (allowedOrigins.has(origin)) return true;
+  const normalized = origin.trim().replace(/\/$/, '');
+  if (allowedOrigins.has(normalized)) return true;
   if (config.NODE_ENV !== 'production') {
     try {
-      const incoming = new URL(origin);
+      const incoming = new URL(normalized);
       for (const allowed of allowedOrigins) {
         const target = new URL(allowed);
         const bothLocal = ['localhost', '127.0.0.1'].includes(incoming.hostname) && ['localhost', '127.0.0.1'].includes(target.hostname);

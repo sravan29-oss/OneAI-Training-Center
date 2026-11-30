@@ -35,6 +35,14 @@ test('landing renders a real desktop scene, mobile fallback and API courses at e
       name: 'Build Your Future With Artificial Intelligence',
     }),
   ).toBeVisible();
+  const agentLogos = page.locator('.hero-assistants img');
+  await expect(agentLogos).toHaveCount(8);
+  await expect.poll(async () => agentLogos.evaluateAll(imgs => imgs.every(
+    img => (img as HTMLImageElement).complete && (img as HTMLImageElement).naturalWidth > 0,
+  ))).toBe(true);
+  for (const agentName of ['ChatGPT', 'Claude', 'Gemini', 'Grok', 'Perplexity', 'Copilot', 'DeepSeek', 'Cursor']) {
+    await expect(page.locator('.hero-assistants').getByText(agentName, { exact: true })).toBeVisible();
+  }
   if (catalog.length)
     await expect(page.locator('.premium-course h3')).toHaveText(
       catalog.map((course) => course.title),

@@ -399,7 +399,7 @@ test('studio end-to-end: admin draft workflow, filter tabs, PDF upload & viewer,
     expect(createdCourse.published).toBe(false);
     expect(createdCourse.thumbnail).toMatch(new RegExp('^/api/studio/courses/' + createdCourse.id + '/thumbnail\\?v='));
 
-    const courseCard = page.locator('article').filter({ hasText: courseTitle });
+    const courseCard = page.locator('article.card').filter({ has: page.getByRole('heading', { name: courseTitle, exact: true }) });
     await expect(courseCard.getByText('Created by E2E Studio Admin')).toBeVisible();
     await courseCard.locator('.admin-course-cover img').scrollIntoViewIfNeeded();
     await expect(courseCard.locator('.admin-course-cover img')).toBeVisible();
@@ -512,7 +512,7 @@ test('studio end-to-end: admin draft workflow, filter tabs, PDF upload & viewer,
     await expect(page.getByText('Workflow state updated to PUBLISHED.')).toBeVisible();
 
     await page.getByRole('button', { name: '← Back to Course Builder' }).click();
-    const publishCourseCard = page.locator('article').filter({ hasText: courseTitle });
+    const publishCourseCard = page.locator('article.card').filter({ has: page.getByRole('heading', { name: courseTitle, exact: true }) });
     await publishCourseCard.getByRole('button', { name: 'Publish course' }).click();
     await expect(publishCourseCard.getByRole('button', { name: 'Unpublish course' })).toBeVisible();
 

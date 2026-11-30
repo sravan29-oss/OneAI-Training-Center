@@ -392,11 +392,15 @@ function CourseBuilderForm({ course, courses, expanded, onExpandedChange }: { co
   const [extraStatus, setExtraStatus] = useState('');
   const [selectedPreview, setSelectedPreview] = useState('');
 
+  const courseStatus = course ? (course.status ?? (course.archived ? 'ARCHIVED' : course.published ? 'PUBLISHED' : 'DRAFT')) : 'DRAFT';
+  const [statusField, setStatusField] = useState<'DRAFT' | 'REVIEW' | 'PUBLISHED' | 'ARCHIVED'>(courseStatus);
+
   useEffect(() => {
     if (!course) return;
     setSlugValue(course.slug ?? '');
     setThumbnailUrl(course.thumbnail ?? '');
-  }, [course?.id, course?.slug, course?.thumbnail]);
+    setStatusField(courseStatus);
+  }, [course?.id, course?.slug, course?.thumbnail, courseStatus]);
 
   useEffect(() => {
     if (!pendingThumb) { setSelectedPreview(''); return; }
@@ -418,8 +422,6 @@ function CourseBuilderForm({ course, courses, expanded, onExpandedChange }: { co
       window.setTimeout(() => setThumbProgress(null), 800);
     }
   };
-
-  const courseStatus = course ? (course.status ?? (course.archived ? 'ARCHIVED' : course.published ? 'PUBLISHED' : 'DRAFT')) : 'DRAFT';
 
   return (
     <details className="card expandable editor" open={course ? expanded : undefined}>
@@ -705,7 +707,7 @@ function CourseBuilderForm({ course, courses, expanded, onExpandedChange }: { co
             {course && (
               <label>
                 Workflow status
-                <select name="status" defaultValue={courseStatus}>
+                <select name="status" value={statusField} onChange={e => setStatusField(e.target.value as 'DRAFT' | 'REVIEW' | 'PUBLISHED' | 'ARCHIVED')}>
                   <option value="DRAFT">Draft</option>
                   <option value="REVIEW">In review</option>
                   <option value="PUBLISHED">Published</option>

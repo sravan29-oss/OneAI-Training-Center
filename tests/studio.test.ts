@@ -582,4 +582,28 @@ test('full studio workflow: course builder, uploads, PDF viewer links, video con
   assert.equal(missingApi.status, 404);
   const missingBody = (await missingApi.json()) as { error: string };
   assert.equal(missingBody.error, 'Endpoint unavailable');
+
+  // 12. CORS preflight & error responses preserve Access-Control-Allow-Origin headers
+  const { config: appConfig } = await import('../server/core.js');
+  const testOrigin = appConfig.WEB_ORIGIN;
+  const preflight = await fetch(base + '/studio/courses/' + course.id + '/resources/upload', {
+    method: 'OPTIONS',
+    headers: {
+      Origin: testOrigin,
+      'Access-Control-Request-Method': 'POST',
+      'Access-Control-Request-Headers': 'Authorization',
+    },
+  });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('access-control-allow-origin'), testOrigin);
+  assert.equal(preflight.headers.get('access-control-allow-credentials'), 'true');
+
+  const unauthUpload = await fetch(base + '/studio/courses/' + course.id + '/resources/upload', {
+    method: 'POST',
+    headers: { Origin: testOrigin },
+    body: coursePdfForm,
+  });
+  assert.equal(unauthUpload.status, 401);
+  assert.equal(unauthUpload.headers.get('access-control-allow-origin'), testOrigin);
+  assert.equal(unauthUpload.headers.get('access-control-allow-credentials'), 'true');
 });

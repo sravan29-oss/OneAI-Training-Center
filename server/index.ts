@@ -18,6 +18,13 @@ import { staff } from './staff.js';
 export const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', config.TRUST_PROXY);
+const corsMiddleware = cors({
+  origin: (origin, callback) => callback(null, isAllowedOrigin(origin)),
+  credentials: true,
+  exposedHeaders: ['X-Session-Expired'],
+});
+app.use(corsMiddleware);
+app.options('*', corsMiddleware);
 app.use(helmet({
   crossOriginResourcePolicy: { policy: 'cross-origin' },
   contentSecurityPolicy: {
@@ -31,11 +38,6 @@ app.use(helmet({
       connectSrc: ["'self'", 'https:'],
     },
   },
-}));
-app.use(cors({
-  origin: (origin, callback) => callback(null, isAllowedOrigin(origin)),
-  credentials: true,
-  exposedHeaders: ['X-Session-Expired'],
 }));
 app.use(rateLimit({ windowMs: 60_000, limit: 1500, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many requests. Please try again shortly.' } }));
 app.use(express.json({ limit: '4mb' }));
@@ -67,6 +69,11 @@ if (existsSync(distIndex)) {
 app.use((_req, res) => res.status(404).json({ error: 'Endpoint unavailable' }));
 const handleError: express.ErrorRequestHandler = (error, req, res, next) => {
   if (res.headersSent) { next(error); return; }
+  const origin = req.headers.origin;
+  if (origin && isAllowedOrigin(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+  }
   const role = (res.locals?.user as { roleName?: string } | undefined)?.roleName ?? 'ANON';
   const logFailure = (status: number, category: string) => {
     if (process.env.NODE_ENV === 'test') return;

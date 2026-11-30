@@ -370,7 +370,7 @@ export async function refresh() {
   return session;
 }
 export async function renewSessionIfNeeded() {
-  if (!accessToken || !accessTokenExpiresAt || accessTokenExpiresAt - Date.now() > 90_000) return;
+  if (accessToken && accessTokenExpiresAt && accessTokenExpiresAt - Date.now() > 90_000) return;
   await refresh();
 }
 export function restoreSession(force = false): Promise<RestoreOutcome> {
@@ -384,6 +384,11 @@ export function restoreSession(force = false): Promise<RestoreOutcome> {
   return bootstrapPromise;
 }
 export async function authenticatedResponse(path: string, options?: RequestInit) {
+  if (!path.startsWith('/auth/') || path === '/auth/me') {
+    if (!accessToken || !accessTokenExpiresAt || accessTokenExpiresAt - Date.now() <= 15_000) {
+      await refresh().catch(() => {});
+    }
+  }
   const sentToken = accessToken;
   const sentIdentity = accessIdentity;
   const changesCookie = ['/auth/login', '/auth/register', '/auth/logout'].includes(path);
@@ -408,6 +413,12 @@ export async function authenticatedBlob(path: string, options?: RequestInit): Pr
 }
 
 export async function uploadWithProgress<T>(path: string, data: FormData, onProgress?: (percent: number) => void, retried = false): Promise<T> {
+  if (!retried) {
+    await renewSessionIfNeeded().catch(() => {});
+  }
+  if (!accessToken) {
+    throw new ApiError(401, 'Please sign in again');
+  }
   return new Promise((resolve, reject) => {
     const sentToken = accessToken;
     const sentIdentity = accessIdentity;
@@ -428,6 +439,8 @@ export async function uploadWithProgress<T>(path: string, data: FormData, onProg
             resolve(await uploadWithProgress<T>(path, data, onProgress, true));
             return;
           }
+          reject(new ApiError(401, 'Please sign in again'));
+          return;
         } catch (error) {
           reject(error);
           return;
@@ -444,12 +457,12 @@ export async function uploadWithProgress<T>(path: string, data: FormData, onProg
       }
       try {
         const parsed = JSON.parse(xhr.responseText) as { error?: string };
-        reject(new ApiError(xhr.status, parsed.error ?? 'Upload failed'));
+        reject(new ApiError(xhr.status, parsed.error ?? fallbackHttpError(xhr.status, 'Upload failed')));
       } catch {
-        reject(new ApiError(xhr.status, 'Upload failed'));
+        reject(new ApiError(xhr.status, fallbackHttpError(xhr.status, 'Upload failed')));
       }
     };
-    xhr.onerror = () => reject(new Error('Network error during upload.'));
+    xhr.onerror = () => reject(new Error('Upload connection failed. Verify your session is active, server storage is configured, and the file size is within limits.'));
     xhr.send(data);
   });
 }
