@@ -678,11 +678,15 @@ export function PersonalContentManager({
       form.append('language', language);
       form.append('published', String(published));
       form.append('downloadable', String(downloadable));
-      await uploadWithProgress('/studio/lessons/' + lessonId + '/files', form, setProgress);
+      const uploaded = await uploadWithProgress<{ assessmentJob?: { deduplicated?: boolean; job?: unknown } | null }>('/studio/lessons/' + lessonId + '/files', form, setProgress);
       setSelectedFile(null);
       setTitle('');
       setDescription('');
-      setMessage('Uploaded "' + (title.trim() || selectedFile.name) + '".');
+      setMessage(
+        uploaded?.assessmentJob?.job && !uploaded.assessmentJob.deduplicated
+          ? 'Uploaded "' + (title.trim() || selectedFile.name) + '". Automatic AI assessment generation queued.'
+          : 'Uploaded "' + (title.trim() || selectedFile.name) + '".',
+      );
       invalidate();
     } catch (err) {
       setError((err as Error).message);

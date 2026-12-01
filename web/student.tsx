@@ -24,6 +24,7 @@ import {
   type PathStep,
   type Question,
   type Quiz,
+  type StudentAssessmentStatus,
   type User,
 } from './api';
 import { AccessDenied, Data, Empty, Feedback, Heading, Meter, PageNotFound, Status, formValues } from './ui';
@@ -32,6 +33,7 @@ import { RichRenderer } from './rich-renderer';
 import { PdfResourceDeck, VideoLecturePlayer } from './studio-media';
 import { CourseResourceList } from './course-resources';
 import { CourseThumbnail } from './course-thumbnail';
+import { StudentAssessmentCard } from './student-assessment';
 import { AiTutorPanel, AskFacultyLessonSection, FacultyDoubtsPage, type LessonContext } from './tutor-panel';
 
 type HistoryEntry = {
@@ -527,7 +529,7 @@ function UpcomingActivities() {
   const quizzes = useData<Quiz[]>('/learning/quizzes', true, 60000);
   const activities = [
     ...(assignments.data ?? []).filter(item => !item.access?.locked && !item.submissions?.length && (!item.dueAt || Date.parse(item.dueAt) >= Date.now())).map(item => ({ id: item.id, title: item.title, day: item.lesson?.day ?? 0, path: '/app/assignments' })),
-    ...(quizzes.data ?? []).filter(item => !item.access?.locked && !item.attempts.some(attempt => attempt.passed) && item.attempts.filter(attempt => attempt.submittedAt).length < item.maxAttempts).map(item => ({ id: item.id, title: item.title, day: item.lesson?.day ?? 0, path: '/app/quizzes' })),
+    ...(quizzes.data ?? []).filter(item => !item.archivedVersion && !item.access?.locked && !item.attempts.some(attempt => attempt.passed) && item.attempts.filter(attempt => attempt.submittedAt).length < item.maxAttempts).map(item => ({ id: item.id, title: item.title, day: item.lesson?.day ?? 0, path: '/app/quizzes' })),
   ].sort((a, b) => a.day - b.day).slice(0, 4);
   return <section className="spaced"><h2>Upcoming activities</h2>{assignments.isPending || quizzes.isPending ? <div className="skeleton" aria-label="Loading" /> :
     <><Status error={assignments.error?.message ?? quizzes.error?.message} />{activities.length ? <div className="card list">{activities.map(item => <Link to={item.path} className="list-row" key={item.id}><strong>{item.title}</strong><span>Day {item.day}</span></Link>)}</div> : <Empty>No activities are currently available.</Empty>}</>}</section>;
@@ -540,9 +542,9 @@ export function LessonPage({ courses, user }: { courses: Course[]; user: User })
 }
 
 const tabs = ['Theory', 'Practice', 'Prompts', 'Assignments', 'Quiz', 'Resources'];
-const difficultyLabels: Record<string, string> = { FOUNDATION: 'Foundation', APPLICATION: 'Application', SYNTHESIS: 'Synthesis' };
 function QuestionDifficulty({ level }: { level?: string }) {
-  return level && difficultyLabels[level] ? <small className="tag">{difficultyLabels[level]}</small> : null;
+  const labels: Record<string, string> = { FOUNDATION: 'Foundation', INTERMEDIATE: 'Intermediate', APPLICATION: 'Application', ADVANCED: 'Advanced', SYNTHESIS: 'Synthesis' };
+  return level && labels[level] ? <small className="tag">{labels[level]}</small> : null;
 }
 
 function LessonView({ lesson, courses, student }: { lesson: Lesson; courses: Course[]; student: boolean }) {
@@ -738,6 +740,21 @@ function ManagedLessonView({
     '/studio/courses/' + encodeURIComponent(course?.id ?? '') + '/resources',
     Boolean(course?.id),
   );
+  const lessonJobQuery = useData<StudentAssessmentStatus>(
+    '/learning/assessment-status?lessonId=' + encodeURIComponent(lesson.id),
+    lesson.quizzes.length === 0,
+    query => (query.state.data?.pendingCount ? 2500 : false),
+  );
+  const prevLessonPending = useRef(0);
+  const lessonPendingCount = lessonJobQuery.data?.pendingCount ?? 0;
+  useEffect(() => {
+    if (prevLessonPending.current > 0 && lessonPendingCount === 0) {
+      void cache.invalidateQueries({ queryKey: ['/learning/lessons/' + lesson.id] });
+      void cache.invalidateQueries({ queryKey: ['/learning/quizzes'] });
+    }
+    prevLessonPending.current = lessonPendingCount;
+  }, [lessonPendingCount, lesson.id, cache]);
+  const liveJobStatus = lessonJobQuery.data?.jobs?.[0] ?? lesson.assessmentJobStatus;
 
   const selectStep = (step: PathStep) => {
     if (step.locked) return;
@@ -932,7 +949,7 @@ function ManagedLessonView({
                   {activeCat === 'quiz' && (
                     <div className="spaced">
                       {lesson.quizzes.length ? (
-                        lesson.quizzes.map(q => <QuizCard key={q.id} quiz={q} />)
+                        lesson.quizzes.map(q => <StudentAssessmentCard key={q.id} quiz={q} ReleaseBadge={ReleaseBadge} />)
                       ) : (
                         <Empty>No quiz configured for this section yet.</Empty>
                       )}
@@ -956,6 +973,28 @@ function ManagedLessonView({
           )}
 
           <Status error={courseResourcesQuery.error?.message} />
+          {activeCat !== 'quiz' && lesson.quizzes.length > 0 && (
+            <details className="card expandable spaced" open={Boolean(lesson.progress)}>
+              <summary><ClipboardCheck size={16} /> Lesson assessments ({lesson.quizzes.length})</summary>
+              <div className="stack spaced">
+                {lesson.quizzes.map(q => <StudentAssessmentCard key={q.id} quiz={q} ReleaseBadge={ReleaseBadge} />)}
+              </div>
+            </details>
+          )}
+          {lesson.quizzes.length === 0 && liveJobStatus && liveJobStatus.status !== 'FAILED' && (
+            <div className="card stack spaced">
+              <strong>
+                {liveJobStatus.status === 'AWAITING_TRANSCRIPT'
+                  ? 'Assessment awaiting video transcript'
+                  : 'AI is preparing this lesson assessment…'}
+              </strong>
+              <small>
+                {liveJobStatus.status === 'AWAITING_TRANSCRIPT'
+                  ? 'Captions or transcript notes are not available yet for this video.'
+                  : `Processing "${liveJobStatus.sourceName}" (${liveJobStatus.progress}%). Once finished, your assessment will appear here and in Assessments.`}
+              </small>
+            </div>
+          )}
           {courseResourcesQuery.data && courseResourcesQuery.data.length > 0 && (
             <details className="card expandable">
               <summary>Course reference resources ({courseResourcesQuery.data.length})</summary>
@@ -1140,7 +1179,7 @@ function LegacyLessonView({
             {tab === 'Practice' && <><LessonPractice c={c} language={language} />{prompts}</>}
             {tab === 'Prompts' && prompts}
             {tab === 'Assignments' && <><div lang={language}><h2>{lessonHeading('assignment', language)}</h2><p>{translated(language, c.assignment, c.assignmentTe)}</p></div>{student && lesson.assignments.map(item => <AssignmentForm key={item.id} assignment={item} language={language} />)}</>}
-            {tab === 'Quiz' && <><h2>{language === 'te' ? 'ఫలితంపై ఆలోచన' : 'Review what you learned'}</h2><p lang={language}>{language === 'te' && c.practical ? c.practical.goal.te : c.check.question}</p><details className="expandable"><summary>{language === 'te' ? 'వివరణ చూడండి' : 'Show explanation'}</summary><p lang={language}>{language === 'te' && c.practical ? c.practical.interpretation.te : c.check.answer}</p></details>{student ? lesson.quizzes.map(quiz => <QuizCard key={quiz.id} quiz={quiz} />) : <StaffLessonQuizzes lessonId={lesson.id} />}</>}
+            {tab === 'Quiz' && <><h2>{language === 'te' ? 'ఫలితంపై ఆలోచన' : 'Review what you learned'}</h2><p lang={language}>{language === 'te' && c.practical ? c.practical.goal.te : c.check.question}</p><details className="expandable"><summary>{language === 'te' ? 'వివరణ చూడండి' : 'Show explanation'}</summary><p lang={language}>{language === 'te' && c.practical ? c.practical.interpretation.te : c.check.answer}</p></details>{student ? lesson.quizzes.map(quiz => <StudentAssessmentCard key={quiz.id} quiz={quiz} ReleaseBadge={ReleaseBadge} />) : <StaffLessonQuizzes lessonId={lesson.id} />}</>}
             {tab === 'Resources' && (
               <>
                 <h2>Additional resources</h2>
@@ -1226,39 +1265,62 @@ function AssignmentForm({ assignment, language }: { assignment: Assignment; lang
   return <details className="card expandable assignment"><summary>{assignment.title}<span className="tag">{last?.marks != null ? 'Evaluated' : last ? 'Submitted' : closed ? 'Closed' : 'Pending'}</span></summary><p lang={language}>{translated(language, assignment.instructions, assignment.instructionsTe ?? undefined)}</p><p className="muted">{assignment.dueAt ? 'Due ' + formatDate(assignment.dueAt) : 'No deadline'} · {assignment.maxMarks} points</p>{last && <div className="submission-info"><p>{last.answer || 'File submission'}</p>{last.fileName && <p>Attached {last.fileName} <button type="button" className="text-link" onClick={() => void download('/learning/submissions/' + last.id + '/file', last.fileName!)}>Download</button></p>}{last.marks != null && <><strong>Marks {last.marks} / {assignment.maxMarks}</strong><p>{last.feedback}</p></>}</div>}{last?.marks == null && !closed && <form className="form" onSubmit={event => { const data = formValues(event); if (!(data.get('attachment') as File | null)?.size) data.delete('attachment'); action.run({ path: '/learning/assignments/' + assignment.id + '/submissions', method: 'POST', data }); }}><label>Answer<textarea name="answer" rows={4} defaultValue={last?.answer} /></label><label>Attachment<input name="attachment" type="file" accept=".pdf,.png,.jpg,.jpeg,.txt,.md" /><small>PDF, PNG, JPEG, TXT, or Markdown, up to 5 MB. Reattach any file when replacing a submission.</small></label><button className="button primary" disabled={action.pending}>{last ? 'Replace submission' : 'Submit assignment'}</button></form>}<Feedback action={action} /></details>;
 }
 function StudentQuizzes() {
-  const query = useData<Quiz[]>('/learning/quizzes', true, 60000);
-  return <><Heading title="Assessments" description="Take a knowledge check or review your completed attempts." /><Data query={query}>{items => items.length ? <div className="stack">{items.map(quiz => <QuizCard key={quiz.id} quiz={quiz} />)}</div> : <Empty>No assessments are available.</Empty>}</Data></>;
-}
-function QuizCard({ quiz }: { quiz: Quiz }) {
-  const [active, setActive] = useState<{ attempt: Attempt; quiz: { questions: Question[] } } | null>(null);
-  const [answers, setAnswers] = useState<Record<string, string>>({});
-  const [review, setReview] = useState('');
-  const [error, setError] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [now, setNow] = useState(Date.now());
   const cache = useQueryClient();
-  const detail = useData<{ answers: { questionId: string; optionId: string }[]; quiz: { questions: Question[] } }>('/learning/quiz-attempts/' + review, !!review);
+  const statusQuery = useData<StudentAssessmentStatus>(
+    '/learning/assessment-status',
+    true,
+    query => (query.state.data?.pendingCount ? 2500 : false),
+  );
+  const pendingCount = statusQuery.data?.pendingCount ?? 0;
+  const awaitingCount = statusQuery.data?.awaitingTranscriptCount ?? 0;
+  const prevPending = useRef(0);
+
   useEffect(() => {
-    if (!active) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, [active]);
-  const seconds = active ? Math.max(0, Math.ceil((new Date(active.attempt.deadline).getTime() - now) / 1000)) : 0;
-  async function finish() {
-    if (!active) return;
-    setBusy(true); setError('');
-    try {
-      await send('/learning/quiz-attempts/' + active.attempt.id + '/submit', 'POST', { answers });
-      setReview(active.attempt.id); setActive(null); void cache.invalidateQueries();
-    } catch (failure) { setError((failure as Error).message); } finally { setBusy(false); }
-  }
-  if (quiz.access?.locked) return <article className="card"><h3>{quiz.title}</h3><ReleaseBadge access={quiz.access} /></article>;
-  return <article className="card quiz-card"><div className="list-row"><div><h3>{quiz.title}</h3><p className="muted">{Math.ceil(quiz.durationSeconds / 60)} min · Pass at {quiz.passPercent}% · {quiz.maxAttempts} attempts {quiz.required && ' · Required'}</p></div>{!active && <button className="button primary" disabled={busy || (quiz.attempts.length >= quiz.maxAttempts && !!quiz.attempts[0]?.submittedAt)} onClick={async () => { setBusy(true); setError(''); try { const value = await send<NonNullable<typeof active>>('/learning/quizzes/' + quiz.id + '/start', 'POST'); setAnswers({}); setReview(''); setNow(Date.now()); setActive(value); void cache.invalidateQueries(); } catch (failure) { setError((failure as Error).message); } finally { setBusy(false); } }}>{quiz.attempts[0] && !quiz.attempts[0].submittedAt ? 'Resume quiz' : quiz.attempts.length ? 'Retake quiz' : 'Start quiz'}</button>}</div>
-    <Status error={error} />
-    {active && <form className="form quiz-form" onSubmit={event => { event.preventDefault(); void finish(); }}><strong>{seconds ? Math.floor(seconds / 60) + ':' + String(seconds % 60).padStart(2, '0') + ' remaining' : 'Time expired. Submit to record your result.'}</strong>{active.quiz.questions.map((question, i) => <fieldset key={question.id} disabled={!seconds}><legend>{i + 1}. {question.text}</legend><QuestionDifficulty level={question.difficulty} />{question.options.map(option => <label key={option.id} className="radio"><input name={question.id} type="radio" checked={answers[question.id] === option.id} onChange={() => setAnswers(value => ({ ...value, [question.id]: option.id }))} />{option.text}</label>)}</fieldset>)}<button className="button primary" disabled={busy}>Submit quiz</button></form>}
-    {!!quiz.attempts.filter(item => item.submittedAt).length && <div className="quiz-attempts">{quiz.attempts.filter(item => item.submittedAt).map(item => <button className="button secondary" key={item.id} onClick={() => setReview(item.id)}>Attempt {item.number} · {item.score}% · {item.passed ? 'Passed' : 'Not passed'}</button>)}</div>}
-    {review && <Data query={detail}>{result => <div className="result"><header><h3>Answer review</h3><button className="icon-button" aria-label="Close answer review" onClick={() => setReview('')}><X size={18} /></button></header>{result.quiz.questions.map(question => <div key={question.id}><strong>{question.text}</strong><p>Your answer: {question.options.find(option => option.id === result.answers.find(answer => answer.questionId === question.id)?.optionId)?.text ?? 'Unanswered'}</p></div>)}</div>}</Data>}
-  </article>;
+    if (prevPending.current > 0 && pendingCount === 0) {
+      void cache.invalidateQueries({ queryKey: ['/learning/quizzes'] });
+    }
+    prevPending.current = pendingCount;
+  }, [pendingCount, cache]);
+
+  const query = useData<Quiz[]>(
+    '/learning/quizzes',
+    true,
+    pendingCount > 0 ? 3000 : 60000,
+  );
+
+  return (
+    <>
+      <Heading title="Assessments" description="Take a knowledge check or review your completed attempts." />
+      {pendingCount > 0 && (
+        <article className="card stack spaced" aria-live="polite">
+          <strong>AI is preparing {pendingCount} lesson assessment(s)…</strong>
+          <small>
+            {statusQuery.data?.jobs.filter(j => !['AWAITING_TRANSCRIPT', 'FAILED'].includes(j.status)).map(j => `${j.courseTitle} · Day ${j.lessonDay} (${j.progress}%)`).join(' · ')
+              || 'Extracting uploaded material and generating questions. This page refreshes automatically.'}
+          </small>
+        </article>
+      )}
+      {awaitingCount > 0 && (
+        <article className="card stack spaced">
+          <strong>{awaitingCount} video lesson(s) awaiting transcript or captions</strong>
+          <small>Assessments for videos without captions are held cleanly until transcripts or study notes are available.</small>
+        </article>
+      )}
+      <Data query={query}>
+        {items => items.length ? (
+          <div className="stack">
+            {items.map(quiz => <StudentAssessmentCard key={quiz.id} quiz={quiz} ReleaseBadge={ReleaseBadge} />)}
+          </div>
+        ) : pendingCount > 0 ? (
+          <div className="skeleton" aria-label="Generating assessment" />
+        ) : awaitingCount > 0 ? (
+          <Empty>Uploaded video lessons are awaiting captions or transcripts before assessments can be generated.</Empty>
+        ) : (
+          <Empty>No assessments are available.</Empty>
+        )}
+      </Data>
+    </>
+  );
 }
 function StudentAttendance() {
   const query = useData<{ lesson: { id: string; day: number; title: string }; status: string }[]>('/learning/attendance');

@@ -12,6 +12,8 @@ import { auth } from './auth.js';
 import { config, db, HttpError, isAllowedOrigin } from './core.js';
 import { learning, publicApi } from './learning.js';
 import { studio } from './studio.js';
+import { assessmentsRouter } from './assessments.js';
+import { startAssessmentWorkerLoop, shutdownAssessmentWorker } from './assessment-jobs.js';
 import { tutor } from './tutor.js';
 import { staff } from './staff.js';
 
@@ -46,6 +48,7 @@ app.use('/api/auth', auth);
 app.use('/api', publicApi);
 app.use('/api/learning', learning);
 app.use('/api/studio', studio);
+app.use('/api/studio', assessmentsRouter);
 app.use('/api/tutor', tutor);
 app.use('/api/staff', staff);
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Endpoint unavailable' }));
@@ -112,8 +115,15 @@ const handleError: express.ErrorRequestHandler = (error, req, res, next) => {
 app.use(handleError);
 
 if (process.env.NODE_ENV !== 'test') {
-  const server = app.listen(config.PORT, () => console.log('One AI API listening on port ' + config.PORT));
-  const shutdown = () => server.close(() => { void db.$disconnect().finally(() => process.exit(0)); });
+  const server = app.listen(config.PORT, () => {
+    console.log('One AI API listening on port ' + config.PORT);
+    startAssessmentWorkerLoop();
+  });
+  const shutdown = () => {
+    void shutdownAssessmentWorker().finally(() => {
+      server.close(() => { void db.$disconnect().finally(() => process.exit(0)); });
+    });
+  };
   process.on('SIGTERM', shutdown);
   process.on('SIGINT', shutdown);
 }

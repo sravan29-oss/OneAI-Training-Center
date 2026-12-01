@@ -6,6 +6,7 @@ const env = { WEB_ORIGIN: webOrigin, PORT: apiPort };
 export default defineConfig({
   testDir: './tests/browser',
   fullyParallel: false,
+  workers: 2,
   use: {
     baseURL: webOrigin,
     channel: process.env.PLAYWRIGHT_CHANNEL || undefined,

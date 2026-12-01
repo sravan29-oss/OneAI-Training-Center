@@ -5,19 +5,51 @@ import multer from 'multer';
 import PDFDocument from 'pdfkit';
 import { z } from 'zod';
 import { actor, body, courseScope, db, email, ensure, id, label, roles, route, serializable, studentCourseScope, verifyLogin } from './core.js';
+import type { Prisma } from '@prisma/client';
+import { isChoiceQuestionType } from '../shared/assessment.js';
 import { accessibleLesson, lessonOrder, lessonSummary, moduleOrder, requireLessonRelease, studentCourses } from './course-access.js';
-import { calculateScore, fileKind } from './rules.js';
+import { calculateScore, fileKind, scoreAssessmentSubmission, type NormalizedSubmittedAnswer } from './rules.js';
 import { pathState, requireActivity, finishPath } from './studio-access.js';
 import { isReadingFile, legacyContentToSections, sectionCategory, sectionsSchema } from '../shared/studio.js';
 import { readStoredFile, removeFile, storeFile } from './teaching-storage.js';
 import { coursePdfFilter, readingRequiredMessage, requireCourseReading, unfinishedCourseReading } from './course-reading.js';
 import { confirmLessonReading, recordReadingView, requireLegacyReading } from './lesson-reading.js';
+import { ensureLessonAssessmentEnqueued, ensureMissingAssessmentsForStudent, kickAssessmentWorker } from './assessment-jobs.js';
 
 export const publicApi = Router();
 export const learning = Router();
 const publicLesson = { id: true, day: true, title: true } as const;
 const submissionFields = { id: true, answer: true, fileName: true, marks: true, feedback: true, gradedAt: true, submittedAt: true } as const;
-const quizFields = { id: true, title: true, durationSeconds: true, passPercent: true, maxAttempts: true, required: true } as const;
+const quizFields = {
+  id: true,
+  title: true,
+  durationSeconds: true,
+  passPercent: true,
+  maxAttempts: true,
+  required: true,
+  totalMarks: true,
+  revision: true,
+  generationSource: true,
+  language: true,
+} as const;
+
+function summarizeQuiz<T extends {
+  revision: number;
+  questions?: { difficulty: string; questionType: string; revision: number }[];
+}>(item: T) {
+  const activeQuestions = (item.questions ?? []).filter(q => q.revision === item.revision);
+  const { questions: _stripped, ...rest } = item;
+  return {
+    ...rest,
+    questionCount: activeQuestions.length,
+    questionTypes: [...new Set(activeQuestions.map(q => q.questionType))],
+    difficultyCounts: {
+      FOUNDATION: activeQuestions.filter(q => q.difficulty === 'FOUNDATION').length,
+      INTERMEDIATE: activeQuestions.filter(q => q.difficulty === 'INTERMEDIATE' || q.difficulty === 'APPLICATION').length,
+      ADVANCED: activeQuestions.filter(q => q.difficulty === 'ADVANCED' || q.difficulty === 'SYNTHESIS').length,
+    },
+  };
+}
 const teluguFont = resolve('server/assets/NotoSansTelugu.ttf');
 
 publicApi.get('/health', route(async (_req, res) => {
@@ -178,7 +210,17 @@ learning.get('/lessons/:id', route(async (req, res) => {
   const own = { studentId: user.id };
   const [assignments, quizzes, progress, bookmark, files, workspace] = await Promise.all([
     db.assignment.findMany({ where: { lessonId: lesson.id }, include: { submissions: { where: own, select: submissionFields } } }),
-    db.quiz.findMany({ where: { lessonId: lesson.id }, select: { ...quizFields, attempts: { where: own, orderBy: { number: 'desc' } } } }),
+    db.quiz.findMany({
+      where: {
+        lessonId: lesson.id,
+        ...(user.roleName === 'STUDENT' ? { isPublished: true, status: 'READY', archivedAt: null } : { archivedAt: null }),
+      },
+      select: {
+        ...quizFields,
+        attempts: { where: own, orderBy: { number: 'desc' } },
+        questions: { select: { difficulty: true, questionType: true, revision: true } },
+      },
+    }),
     db.lessonProgress.findUnique({ where: { studentId_lessonId: { ...own, lessonId: lesson.id } } }),
     db.bookmark.findUnique({ where: { studentId_lessonId: { ...own, lessonId: lesson.id } } }),
     db.teachingFile.findMany({
@@ -193,7 +235,7 @@ learning.get('/lessons/:id', route(async (req, res) => {
 
   const { draft: _draft, live, draftState, content, ...summary } = lesson;
   if (user.roleName !== 'STUDENT') {
-    res.json({ ...summary, draftState, content, live, files, assignments, quizzes, progress, bookmark });
+    res.json({ ...summary, draftState, content, live, files, assignments, quizzes: quizzes.map(summarizeQuiz), progress, bookmark });
     return;
   }
 
@@ -226,6 +268,24 @@ learning.get('/lessons/:id', route(async (req, res) => {
     }).catch(() => {});
   }
 
+  const hasQuizStep = Boolean(state?.steps.some(s => sectionCategory(s.kind) === 'quiz'));
+  const quizUnlocked = !state || !hasQuizStep || state.steps.some(s => sectionCategory(s.kind) === 'quiz' && !s.locked);
+
+  if (quizzes.length === 0 && process.env.NODE_ENV !== 'test') {
+    await ensureLessonAssessmentEnqueued(lesson.id).catch(() => null);
+    kickAssessmentWorker();
+  }
+  const latestLessonJob = quizzes.length === 0
+    ? await db.contentProcessingJob.findFirst({
+        where: {
+          lessonId: lesson.id,
+          status: { in: ['PENDING', 'PROCESSING', 'EXTRACTING', 'GENERATING', 'VALIDATING', 'AWAITING_TRANSCRIPT'] },
+        },
+        orderBy: { createdAt: 'desc' },
+        select: { id: true, status: true, progress: true, sourceName: true, updatedAt: true },
+      })
+    : null;
+
   res.json({
     ...summary,
     content: lesson.managed ? {} : safeContent,
@@ -235,7 +295,8 @@ learning.get('/lessons/:id', route(async (req, res) => {
     files,
     readingConfirmed: readingFiles.length > 0 && confirmedFiles === readingFiles.length,
     assignments: !state || state.steps.some(s => sectionCategory(s.kind) === 'assignment' && !s.locked) ? assignments : [],
-    quizzes: !state || state.steps.some(s => sectionCategory(s.kind) === 'quiz' && !s.locked) ? quizzes : [],
+    quizzes: quizUnlocked ? quizzes.map(summarizeQuiz) : [],
+    assessmentJobStatus: latestLessonJob,
     progress,
     bookmark,
   });
@@ -254,6 +315,10 @@ learning.put('/lessons/:id/progress', roles('STUDENT'), route(async (req, res) =
     const data = { studentId: user.id, lessonId: lesson.id };
     return tx.lessonProgress.upsert({ where: { studentId_lessonId: data }, update: {}, create: data });
   });
+  if (process.env.NODE_ENV !== 'test') {
+    await ensureLessonAssessmentEnqueued(progress.lessonId).catch(() => null);
+    kickAssessmentWorker();
+  }
   res.json(progress);
 }));
 
@@ -265,7 +330,13 @@ learning.put('/lessons/:id/reading/view', roles('STUDENT'), route(async (req, re
 
 learning.post('/lessons/:id/reading/confirm', roles('STUDENT'), route(async (req, res) => {
   const input = z.object({ sectionId: id.optional(), confirmed: z.literal(true) }).parse(req.body);
-  res.json(await serializable(tx => confirmLessonReading(tx, actor(res), id.parse(req.params.id), input.sectionId)));
+  const lessonId = id.parse(req.params.id);
+  const result = await serializable(tx => confirmLessonReading(tx, actor(res), lessonId, input.sectionId));
+  if (process.env.NODE_ENV !== 'test') {
+    await ensureLessonAssessmentEnqueued(lessonId).catch(() => null);
+    kickAssessmentWorker();
+  }
+  res.json(result);
 }));
 
 learning.put('/lessons/:id/bookmark', roles('STUDENT'), route(async (req, res) => {
@@ -363,28 +434,145 @@ learning.get('/submissions/:id/file', roles('STUDENT'), route(async (req, res) =
   res.attachment(submission.fileName).type(submission.fileType ?? 'application/octet-stream').send(bytes);
 }));
 
-learning.get('/quizzes', roles('STUDENT'), route(async (_req, res) => {
+const listStudentQuizzes = route(async (_req, res) => {
   const user = actor(res);
+  if (process.env.NODE_ENV !== 'test') {
+    await ensureMissingAssessmentsForStudent(user.id).catch(() => null);
+    kickAssessmentWorker();
+  }
   const [items, access, reading] = await Promise.all([
-    db.quiz.findMany({ where: { lesson: { module: { course: courseScope(user) } } }, select: { ...quizFields, lesson: { select: { ...publicLesson, module: { select: { courseId: true } } } }, attempts: { where: { studentId: user.id }, orderBy: { number: 'desc' } } }, orderBy: { lesson: { day: 'asc' } } }),
+    db.quiz.findMany({
+      where: {
+        lesson: { module: { course: courseScope(user) } },
+        OR: [
+          { isPublished: true, status: 'READY', archivedAt: null },
+          { archivedAt: { not: null }, attempts: { some: { studentId: user.id } } },
+        ],
+      },
+      select: {
+        ...quizFields,
+        archivedAt: true,
+        isPublished: true,
+        lesson: { select: { ...publicLesson, module: { select: { courseId: true, title: true } } } },
+        attempts: { where: { studentId: user.id }, orderBy: { number: 'desc' } },
+        questions: { select: { difficulty: true, questionType: true, revision: true } },
+      },
+      orderBy: [{ lesson: { day: 'asc' } }, { revision: 'desc' }],
+    }),
     lessonAccessMap(user.id),
     unfinishedCourseReading(user.id),
   ]);
+  const courseTitleMap = new Map((await studentCourses(user.id)).map(c => [c.id, c.title]));
   res.json(items.filter(item => access.has(item.lesson.id)).map(item => {
     const { module, ...lesson } = item.lesson;
     const state = reading.has(module.courseId)
       ? { locked: true, condition: readingRequiredMessage, unlockAt: null, overridden: false }
       : access.get(lesson.id);
-    return { ...item, lesson, access: state };
+    const { archivedAt, isPublished, ...summary } = summarizeQuiz(item);
+    return {
+      ...summary,
+      archivedVersion: Boolean(archivedAt) || !isPublished,
+      courseId: module.courseId,
+      courseTitle: courseTitleMap.get(module.courseId) ?? module.title,
+      moduleTitle: module.title,
+      lesson,
+      access: state,
+    };
   }));
+});
+learning.get('/quizzes', roles('STUDENT'), listStudentQuizzes);
+learning.get('/assessments', roles('STUDENT'), listStudentQuizzes);
+
+learning.get('/assessment-status', roles('STUDENT'), route(async (req, res) => {
+  const user = actor(res);
+  const query = z.object({ lessonId: id.optional(), courseId: id.optional() }).parse(req.query);
+  if (process.env.NODE_ENV !== 'test') {
+    await ensureMissingAssessmentsForStudent(user.id).catch(() => null);
+    kickAssessmentWorker();
+  }
+  const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const jobs = await db.contentProcessingJob.findMany({
+    where: {
+      ...(query.lessonId ? { lessonId: query.lessonId } : {}),
+      ...(query.courseId ? { courseId: query.courseId } : {}),
+      lesson: { visible: true, module: { course: courseScope(user) } },
+      status: { in: ['PENDING', 'PROCESSING', 'EXTRACTING', 'GENERATING', 'VALIDATING', 'AWAITING_TRANSCRIPT'] },
+      updatedAt: { gte: since },
+    },
+    select: {
+      id: true,
+      courseId: true,
+      lessonId: true,
+      status: true,
+      progress: true,
+      sourceName: true,
+      updatedAt: true,
+      course: { select: { title: true } },
+      lesson: { select: { day: true, title: true } },
+    },
+    orderBy: { updatedAt: 'desc' },
+    take: 25,
+  });
+  const pendingStatuses = new Set(['PENDING', 'PROCESSING', 'EXTRACTING', 'GENERATING', 'VALIDATING']);
+  const pendingCount = jobs.filter(j => pendingStatuses.has(j.status)).length;
+  const awaitingTranscriptCount = jobs.filter(j => j.status === 'AWAITING_TRANSCRIPT').length;
+  res.json({
+    pendingCount,
+    awaitingTranscriptCount,
+    jobs: jobs.map(j => ({
+      id: j.id,
+      courseId: j.courseId,
+      lessonId: j.lessonId,
+      status: j.status,
+      progress: j.progress,
+      sourceName: j.sourceName,
+      courseTitle: j.course.title,
+      lessonDay: j.lesson.day,
+      lessonTitle: j.lesson.title,
+      updatedAt: j.updatedAt,
+    })),
+  });
 }));
 
-learning.post('/quizzes/:id/start', roles('STUDENT'), route(async (req, res) => {
+const getStudentQuizDetail = route(async (req, res) => {
+  const user = actor(res);
+  const target = await db.quiz.findFirst({
+    where: {
+      id: id.parse(req.params.id),
+      isPublished: true,
+      status: 'READY',
+      archivedAt: null,
+      lesson: { module: { course: courseScope(user) } },
+    },
+    select: {
+      ...quizFields,
+      lessonId: true,
+      lesson: { select: { ...publicLesson, moduleId: true, module: { select: { courseId: true, title: true, position: true } } } },
+      attempts: { where: { studentId: user.id }, orderBy: { number: 'desc' } },
+      questions: { select: { difficulty: true, questionType: true, revision: true } },
+    },
+  });
+  ensure(target, 404, 'Quiz unavailable');
+  await requireCourseReading(user.id, target.lesson.module.courseId, db);
+  await requireLessonRelease(user.id, target.lesson.module.courseId, target.lesson.moduleId, target.lessonId, db);
+  const summary = summarizeQuiz(target);
+  res.json(summary);
+});
+learning.get('/quizzes/:id', roles('STUDENT'), getStudentQuizDetail);
+learning.get('/assessments/:id', roles('STUDENT'), getStudentQuizDetail);
+
+const startStudentQuiz = route(async (req, res) => {
   const user = actor(res);
   const result = await serializable(async tx => {
     const target = await tx.quiz.findFirst({
-      where: { id: req.params.id, lesson: { module: { course: courseScope(user) } } },
-      select: { ...quizFields, revision: true, lessonId: true, lesson: { select: { moduleId: true, module: { select: { courseId: true } } } } },
+      where: {
+        id: id.parse(req.params.id),
+        isPublished: true,
+        status: 'READY',
+        archivedAt: null,
+        lesson: { module: { course: courseScope(user) } },
+      },
+      select: { ...quizFields, lessonId: true, lesson: { select: { moduleId: true, module: { select: { courseId: true } } } } },
     });
     ensure(target, 404, 'Quiz unavailable');
     const { lesson, ...quiz } = target;
@@ -395,25 +583,72 @@ learning.post('/quizzes/:id/start', roles('STUDENT'), route(async (req, res) => 
     const now = new Date();
     const ongoing = previous && !previous.submittedAt && previous.deadline > now ? previous : null;
     if (!ongoing && previous && !previous.submittedAt) {
-      await tx.quizAttempt.update({ where: { id: previous.id }, data: { submittedAt: previous.deadline, score: 0, passed: false } });
+      await tx.quizAttempt.update({ where: { id: previous.id }, data: { submittedAt: previous.deadline, score: 0, earnedMarks: 0, passed: false } });
     }
     if (!ongoing && (previous?.number ?? 0) >= quiz.maxAttempts) return null;
     const revision = ongoing?.revision ?? quiz.revision;
     const questions = await tx.question.findMany({
       where: { quizId: quiz.id, revision },
       orderBy: { position: 'asc' },
-      select: { id: true, text: true, difficulty: true, options: { orderBy: { position: 'asc' }, select: { id: true, text: true } } },
+      select: {
+        id: true,
+        position: true,
+        questionType: true,
+        difficulty: true,
+        marks: true,
+        text: true,
+        codingSpec: true,
+        options: { orderBy: { position: 'asc' }, select: { id: true, text: true } },
+      },
     });
     ensure(questions.length, 404, 'Quiz unavailable');
-    const attempt = ongoing ?? await tx.quizAttempt.create({ data: { quizId: quiz.id, revision, studentId: user.id, number: (previous?.number ?? 0) + 1, deadline: new Date(now.getTime() + quiz.durationSeconds * 1000) } });
-    return { quiz: { ...quiz, revision, questions }, attempt };
+    const totalMarks = questions.reduce((sum, q) => sum + Math.max(1, q.marks || 1), 0);
+    const attempt = ongoing ?? await tx.quizAttempt.create({
+      data: {
+        quizId: quiz.id,
+        revision,
+        studentId: user.id,
+        number: (previous?.number ?? 0) + 1,
+        deadline: new Date(now.getTime() + quiz.durationSeconds * 1000),
+        totalMarks,
+      },
+    });
+    return { quiz: { ...quiz, totalMarks, revision, questions }, attempt };
   });
   ensure(result, 409, 'No attempts remain for this quiz');
   res.json(result);
+});
+learning.post('/quizzes/:id/start', roles('STUDENT'), startStudentQuiz);
+learning.post('/assessments/:id/start', roles('STUDENT'), startStudentQuiz);
+
+const answerValueSchema = z.union([
+  z.string().max(12000),
+  z.object({
+    optionId: id.optional(),
+    textAnswer: z.string().max(12000).optional(),
+  }),
+]);
+const answerRecordSchema = z.record(id, answerValueSchema).refine(value => Object.keys(value).length <= 100);
+
+learning.put('/quiz-attempts/:id/answers', roles('STUDENT'), route(async (req, res) => {
+  const { answers } = z.object({ answers: answerRecordSchema }).parse(req.body);
+  const user = actor(res);
+  const attempt = await db.quizAttempt.findFirst({
+    where: { id: id.parse(req.params.id), studentId: user.id, quiz: { lesson: { module: { course: courseScope(user) } } } },
+  });
+  ensure(attempt, 404, 'Attempt unavailable');
+  ensure(!attempt.submittedAt, 409, 'This attempt has already been submitted');
+  ensure(attempt.deadline.getTime() >= Date.now(), 409, 'Time expired for this attempt');
+  const updated = await db.quizAttempt.update({
+    where: { id: attempt.id },
+    data: { draftAnswers: answers as Prisma.InputJsonValue },
+    select: { id: true, draftAnswers: true },
+  });
+  res.json(updated);
 }));
 
 learning.post('/quiz-attempts/:id/submit', roles('STUDENT'), route(async (req, res) => {
-  const { answers } = z.object({ answers: z.record(id, id).refine(value => Object.keys(value).length <= 100) }).parse(req.body);
+  const { answers } = z.object({ answers: answerRecordSchema }).parse(req.body);
   const user = actor(res);
   const result = await serializable(async tx => {
     const attempt = await tx.quizAttempt.findFirst({ where: { id: req.params.id, studentId: user.id, quiz: { lesson: { module: { course: courseScope(user) } } } }, include: { quiz: true } });
@@ -424,37 +659,118 @@ learning.post('/quiz-attempts/:id/submit', roles('STUDENT'), route(async (req, r
     await requireActivity(user.id, lesson.id, 'Quiz', tx);
     if (attempt.submittedAt) return attempt;
     const inTime = attempt.deadline.getTime() >= Date.now();
-    const selected = inTime ? answers : {};
+    const rawAnswers = inTime ? answers : {};
     const questions = await tx.question.findMany({ where: { quizId: attempt.quizId, revision: attempt.revision }, include: { options: true } });
-    for (const [questionId, optionId] of Object.entries(selected)) {
-      ensure(questions.some(question => question.id === questionId && question.options.some(option => option.id === optionId)), 400, 'One or more answers are invalid');
+    const qMap = new Map(questions.map(q => [q.id, q]));
+    const normalized: Record<string, NormalizedSubmittedAnswer> = {};
+
+    for (const [questionId, val] of Object.entries(rawAnswers)) {
+      const question = qMap.get(questionId);
+      ensure(question, 400, 'One or more answers are invalid');
+      const isChoice = isChoiceQuestionType(question.questionType as Parameters<typeof isChoiceQuestionType>[0]) && question.options.length > 0;
+      if (isChoice) {
+        const optionId = typeof val === 'string' ? val : val.optionId;
+        if (optionId) {
+          ensure(question.options.some(option => option.id === optionId), 400, 'One or more answers are invalid');
+          normalized[questionId] = { optionId };
+        }
+      } else {
+        const textAnswer = typeof val === 'string' ? val : (val.textAnswer ?? '');
+        normalized[questionId] = { textAnswer };
+      }
     }
-    const score = inTime ? calculateScore(questions, selected) : 0;
+
+    const totalMarksAll = questions.reduce((sum, q) => sum + Math.max(1, q.marks || 1), 0);
+    const scored = inTime
+      ? scoreAssessmentSubmission(questions, normalized)
+      : { score: 0, earnedMarks: 0, totalMarks: totalMarksAll, gradingStatus: 'AUTO_GRADED' as const, perQuestion: [] };
+
     const saved = await tx.quizAttempt.update({
       where: { id: attempt.id },
       data: {
         submittedAt: new Date(),
-        score,
-        passed: inTime && score >= attempt.quiz.passPercent,
-        answers: { create: Object.entries(selected).map(([questionId, optionId]) => ({ questionId, optionId })) },
+        score: scored.score,
+        earnedMarks: scored.earnedMarks,
+        totalMarks: scored.totalMarks,
+        passed: inTime && scored.score >= attempt.quiz.passPercent,
+        gradingStatus: scored.gradingStatus,
+        answers: {
+          create: scored.perQuestion.map(item => ({
+            questionId: item.questionId,
+            optionId: item.optionId,
+            textAnswer: item.textAnswer,
+            isCorrect: item.isCorrect,
+            marksAwarded: item.marksAwarded,
+            feedback: item.feedback,
+          })),
+        },
       },
     });
     await finishPath(user.id, lesson.id, tx);
     return saved;
   });
-  res.json({ id: result.id, score: result.score, passed: result.passed });
+  res.json({
+    id: result.id,
+    score: result.score,
+    earnedMarks: result.earnedMarks,
+    totalMarks: result.totalMarks,
+    passed: result.passed,
+    gradingStatus: result.gradingStatus,
+  });
 }));
 
 learning.get('/quiz-attempts/:id', roles('STUDENT'), route(async (req, res) => {
-  const attempt = await db.quizAttempt.findFirst({ where: { id: req.params.id, studentId: actor(res).id, submittedAt: { not: null } }, include: { answers: true, quiz: true } });
+  const user = actor(res);
+  const attempt = await db.quizAttempt.findFirst({ where: { id: req.params.id, studentId: user.id, submittedAt: { not: null } }, include: { answers: true, quiz: true } });
   ensure(attempt, 404, 'Attempt results unavailable');
-  await accessibleLesson(actor(res), attempt.quiz.lessonId);
+  await accessibleLesson(user, attempt.quiz.lessonId);
+  const submittedCount = await db.quizAttempt.count({
+    where: { quizId: attempt.quizId, studentId: user.id, submittedAt: { not: null } },
+  });
+  const revealExplanations = attempt.quiz.generationSource !== 'MANUAL'
+    && (Boolean(attempt.passed) || submittedCount >= attempt.quiz.maxAttempts);
+
   const questions = await db.question.findMany({
     where: { quizId: attempt.quizId, revision: attempt.revision },
     orderBy: { position: 'asc' },
-    select: { id: true, text: true, options: { orderBy: { position: 'asc' }, select: { id: true, text: true } } },
+    select: {
+      id: true,
+      position: true,
+      questionType: true,
+      difficulty: true,
+      marks: true,
+      topic: true,
+      sourceReference: true,
+      text: true,
+      codingSpec: true,
+      ...(revealExplanations ? { explanation: true, correctAnswerText: true, rubric: true } : {}),
+      options: {
+        orderBy: { position: 'asc' },
+        select: {
+          id: true,
+          text: true,
+          ...(revealExplanations ? { correct: true } : {}),
+        },
+      },
+    },
   });
-  res.json({ id: attempt.id, score: attempt.score, passed: attempt.passed, answers: attempt.answers, quiz: { id: attempt.quizId, title: attempt.quiz.title, questions } });
+  res.json({
+    id: attempt.id,
+    score: attempt.score,
+    earnedMarks: attempt.earnedMarks,
+    totalMarks: attempt.totalMarks,
+    passed: attempt.passed,
+    gradingStatus: attempt.gradingStatus,
+    explanationsPermitted: revealExplanations,
+    answers: attempt.answers,
+    quiz: {
+      id: attempt.quizId,
+      title: attempt.quiz.title,
+      passPercent: attempt.quiz.passPercent,
+      totalMarks: attempt.quiz.totalMarks,
+      questions,
+    },
+  });
 }));
 
 learning.get('/announcements', route(async (_req, res) => {
@@ -488,12 +804,15 @@ learning.post('/certificates/:courseId', roles('STUDENT'), route(async (req, res
     ensure(!existing?.revokedAt, 409, 'This certificate has been revoked');
     if (existing) return existing;
     const lesson = { module: { courseId: course.id }, visible: true };
-    const [total, completed, outstanding, missingAssignments, threshold, attendance, present] = await Promise.all([
+    const [total, completed, requiredQuizzes, missingAssignments, threshold, attendance, present] = await Promise.all([
       tx.lesson.count({ where: lesson }),
       tx.lessonProgress.count({ where: { studentId: user.id, lesson } }),
       course.requireRequiredQuizzes
-        ? tx.quiz.count({ where: { lesson, required: true, attempts: { none: { studentId: user.id, passed: true } } } })
-        : Promise.resolve(0),
+        ? tx.quiz.findMany({
+            where: { lesson, required: true, isPublished: true, status: 'READY', archivedAt: null },
+            select: { id: true, versionGroupId: true },
+          })
+        : Promise.resolve([]),
       course.requireAllAssignments
         ? tx.assignment.count({ where: { lesson, submissions: { none: { studentId: user.id } } } })
         : Promise.resolve(0),
@@ -501,6 +820,16 @@ learning.post('/certificates/:courseId', roles('STUDENT'), route(async (req, res
       tx.attendance.count({ where: { studentId: user.id, lesson, status: { not: 'EXCUSED' } } }),
       tx.attendance.count({ where: { studentId: user.id, lesson, status: 'PRESENT' } }),
     ]);
+    let outstanding = 0;
+    if (requiredQuizzes.length) {
+      const passedAttempts = await tx.quizAttempt.findMany({
+        where: { studentId: user.id, passed: true, quiz: { lesson } },
+        select: { quizId: true, quiz: { select: { versionGroupId: true } } },
+      });
+      const passedQuizIds = new Set(passedAttempts.map(a => a.quizId));
+      const passedGroups = new Set(passedAttempts.map(a => a.quiz.versionGroupId).filter(Boolean));
+      outstanding = requiredQuizzes.filter(q => !passedQuizIds.has(q.id) && (!q.versionGroupId || !passedGroups.has(q.versionGroupId))).length;
+    }
     ensure(!course.requireAllLessons || (total > 0 && completed === total), 409, 'Complete every lesson and pass all required assessments');
     ensure(outstanding === 0 && missingAssignments === 0, 409, 'Complete every lesson and pass all required assessments');
     const requiredAttendance = course.minAttendancePercent ?? Number(threshold?.value ?? 0);

@@ -2,6 +2,7 @@ import 'dotenv/config';
 import bcrypt from 'bcryptjs';
 import { PrismaClient } from '@prisma/client';
 import { PrismaPg } from '@prisma/adapter-pg';
+import { defaultAutoAssessmentPolicy } from '../shared/assessment.js';
 
 const db = new PrismaClient({
   adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL, connectionTimeoutMillis: 5000 }),
@@ -20,6 +21,35 @@ async function main() {
     where: { key: 'certificateAttendancePercent' },
     update: {},
     create: { key: 'certificateAttendancePercent', value: '0' },
+  });
+  await db.setting.upsert({
+    where: { key: 'autoAssessmentEnabled' },
+    update: {},
+    create: { key: 'autoAssessmentEnabled', value: 'true' },
+  });
+  await db.setting.upsert({
+    where: { key: 'autoAssessmentPublishMode' },
+    update: {},
+    create: { key: 'autoAssessmentPublishMode', value: 'AUTO_PUBLISH' },
+  });
+  const existingDefaults = await db.setting.findUnique({ where: { key: 'autoAssessmentDefaults' } });
+  const legacyDefaults = JSON.stringify({
+    timeLimitMinutes: 15,
+    passPercent: 70,
+    maxAttempts: 3,
+    requiredForCertification: true,
+    languageMode: 'auto',
+    mcqCount: 10,
+    trueFalseCount: 5,
+    fillBlankCount: 5,
+    shortAnswerCount: 3,
+    scenarioCount: 2,
+    includeCodingWhenRelevant: true,
+  });
+  await db.setting.upsert({
+    where: { key: 'autoAssessmentDefaults' },
+    update: existingDefaults?.value === legacyDefaults ? { value: JSON.stringify(defaultAutoAssessmentPolicy) } : {},
+    create: { key: 'autoAssessmentDefaults', value: JSON.stringify(defaultAutoAssessmentPolicy) },
   });
 
   const email = process.env.ADMIN_EMAIL?.trim().toLowerCase();

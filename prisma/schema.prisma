@@ -45,6 +45,7 @@ model User {
   doubtReplies FacultyDoubtReply[]
   lessonOverrides EnrollmentLessonOverride[]
   createdCourses Course[] @relation("CourseCreator")
+  triggeredJobs ContentProcessingJob[]
 }
 model Student {
   lessonReadings LessonReading[]
@@ -116,6 +117,8 @@ model Course {
   resources CourseResource[]
   tutorThreads TutorThread[]
   doubts FacultyDoubt[]
+  quizzes Quiz[]
+  processingJobs ContentProcessingJob[]
   createdAt DateTime @default(now())
   updatedAt DateTime @default(now()) @updatedAt
   @@index([createdById])
@@ -136,6 +139,8 @@ model CourseModule {
   title String
   lessons Lesson[]
   accessOverrides EnrollmentModuleOverride[]
+  quizzes Quiz[]
+  processingJobs ContentProcessingJob[]
   @@unique([courseId, position])
 }
 model Lesson {
@@ -173,6 +178,7 @@ model Lesson {
   assignments Assignment[]
   quizzes Quiz[]
   attendance Attendance[]
+  processingJobs ContentProcessingJob[]
   @@unique([moduleId, day])
 }
 model Enrollment {
@@ -264,17 +270,40 @@ model AssignmentSubmission {
 }
 model Quiz {
   id String @id @default(cuid())
+  courseId String?
+  moduleId String?
   lessonId String
+  course Course? @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  module CourseModule? @relation(fields: [moduleId], references: [id], onDelete: Cascade)
   lesson Lesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
   title String
+  generationSource String @default("MANUAL")
+  status String @default("READY")
   durationSeconds Int @default(600)
   passPercent Int @default(70)
   maxAttempts Int @default(3)
+  totalMarks Int @default(0)
   required Boolean @default(false)
+  isPublished Boolean @default(true)
   revision Int @default(1)
+  versionGroupId String?
+  archivedAt DateTime?
+  sourceHash String @default("")
+  sourceContentId String?
+  language String @default("English")
+  aiModel String @default("")
+  generationNotes String @default("")
+  learningObjectives Json @default("[]")
+  keyConcepts Json @default("[]")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @default(now()) @updatedAt
   questions Question[]
   attempts QuizAttempt[]
+  jobs ContentProcessingJob[]
   @@index([lessonId])
+  @@index([courseId, isPublished, status])
+  @@index([lessonId, isPublished, archivedAt])
+  @@index([versionGroupId])
 }
 model Question {
   id String @id @default(cuid())
@@ -282,9 +311,17 @@ model Question {
   quiz Quiz @relation(fields: [quizId], references: [id], onDelete: Cascade)
   position Int
   revision Int @default(1)
+  questionType String @default("MCQ")
   difficulty String @default("FOUNDATION")
+  marks Int @default(1)
+  topic String @default("")
+  sourceReference String @default("")
   text String
   explanation String
+  correctAnswerText String @default("")
+  rubric String @default("")
+  codingSpec Json?
+  createdAt DateTime @default(now())
   options QuizOption[]
   answers QuizAnswer[]
   @@unique([quizId, revision, position])
@@ -311,19 +348,67 @@ model QuizAttempt {
   deadline DateTime
   submittedAt DateTime?
   score Int?
+  earnedMarks Int @default(0)
+  totalMarks Int @default(0)
   passed Boolean?
+  gradingStatus String @default("AUTO_GRADED")
+  draftAnswers Json @default("{}")
+  evaluatedAt DateTime?
   answers QuizAnswer[]
   @@unique([quizId, studentId, number])
   @@index([studentId])
+  @@index([quizId, gradingStatus])
 }
 model QuizAnswer {
   attemptId String
   questionId String
-  optionId String
+  optionId String?
+  textAnswer String @default("")
+  isCorrect Boolean?
+  marksAwarded Int?
+  feedback String @default("")
+  updatedAt DateTime @default(now()) @updatedAt
   attempt QuizAttempt @relation(fields: [attemptId], references: [id], onDelete: Cascade)
   question Question @relation(fields: [questionId], references: [id], onDelete: Restrict)
-  option QuizOption @relation(fields: [optionId], references: [id], onDelete: Restrict)
+  option QuizOption? @relation(fields: [optionId], references: [id], onDelete: Restrict)
   @@id([attemptId, questionId])
+}
+model ContentProcessingJob {
+  id String @id @default(cuid())
+  courseId String
+  moduleId String
+  lessonId String
+  contentId String?
+  sourceKind String
+  sourceName String @default("")
+  sourceHash String
+  assessmentId String?
+  triggeredById String?
+  forceRegenerate Boolean @default(false)
+  status String @default("PENDING")
+  progress Int @default(0)
+  stageMessage String @default("")
+  errorMessage String?
+  limitations Json @default("[]")
+  configSnapshot Json @default("{}")
+  retryCount Int @default(0)
+  maxRetries Int @default(3)
+  nextRetryAt DateTime?
+  lockedAt DateTime?
+  startedAt DateTime?
+  completedAt DateTime?
+  durationMs Int?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @default(now()) @updatedAt
+  course Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  module CourseModule @relation(fields: [moduleId], references: [id], onDelete: Cascade)
+  lesson Lesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  assessment Quiz? @relation(fields: [assessmentId], references: [id], onDelete: SetNull)
+  triggeredBy User? @relation(fields: [triggeredById], references: [id], onDelete: SetNull)
+  @@index([lessonId, createdAt])
+  @@index([status, nextRetryAt, lockedAt])
+  @@index([contentId])
+  @@index([lessonId, sourceHash])
 }
 model Attendance {
   studentId String

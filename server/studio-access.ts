@@ -10,12 +10,13 @@ export async function pathState(studentId: string, lessonId: string, tx: Prisma.
     tx.sectionProgress.findMany({ where: { studentId, lessonId } }),
     tx.videoProgress.findMany({ where: { studentId, lessonId } }),
     tx.quiz.findMany({
-      where: { lessonId },
+      where: { lessonId, isPublished: true, status: 'READY', archivedAt: null },
       select: {
         id: true,
         title: true,
         passPercent: true,
         maxAttempts: true,
+        versionGroupId: true,
         attempts: { where: { studentId }, select: { id: true, passed: true, score: true, submittedAt: true } },
       },
     }),
@@ -30,6 +31,14 @@ export async function pathState(studentId: string, lessonId: string, tx: Prisma.
     }),
   ]);
 
+  const groupIds = quizzes.map(q => q.versionGroupId).filter((v): v is string => Boolean(v));
+  const passedGroupRows = groupIds.length
+    ? await tx.quizAttempt.findMany({
+        where: { studentId, passed: true, quiz: { versionGroupId: { in: groupIds } } },
+        select: { quiz: { select: { versionGroupId: true } } },
+      })
+    : [];
+  const passedGroups = new Set(passedGroupRows.map(r => r.quiz.versionGroupId).filter(Boolean));
   const spMap = new Map(sectionProgressRows.map(r => [r.sectionKey, r]));
   const vpMap = new Map(videoProgressRows.map(r => [r.sectionKey, r]));
   const legacyCompleted = new Set(workspace?.completed ?? []);
@@ -46,7 +55,9 @@ export async function pathState(studentId: string, lessonId: string, tx: Prisma.
     let statusDetail = '';
 
     if (cat === 'quiz') {
-      complete = quizzes.length > 0 && quizzes.every(q => q.attempts.some(a => a.passed));
+      complete = quizzes.length > 0 && quizzes.every(q =>
+        q.attempts.some(a => a.passed) || (q.versionGroupId ? passedGroups.has(q.versionGroupId) : false),
+      );
       if (!complete && quizzes.length) {
         const used = quizzes.reduce((sum, q) => sum + q.attempts.filter(a => a.submittedAt).length, 0);
         const totalAllowed = quizzes.reduce((sum, q) => sum + q.maxAttempts, 0);
@@ -124,6 +135,10 @@ export async function requireActivity(studentId: string, lessonId: string, kind:
   if (!state.managed) return;
   const cat = kind.toLowerCase();
   const section = state.steps.find(s => sectionCategory(s.kind) === cat);
+  if (kind === 'Quiz' && !section) {
+    // Allow auto-generated / standalone lesson assessments when no Quiz step restricts order
+    return;
+  }
   ensure(section && !section.locked, 423, section?.reason || 'This activity is outside the published learning path.');
 }
 
@@ -143,14 +158,25 @@ export async function finishLegacyReading(studentId: string, lessonId: string, t
   if (!confirmed.length) return 'the lesson reading';
   const lesson = await tx.lesson.findUniqueOrThrow({ where: { id: lessonId }, select: {
     files: { where: { published: true }, select: { id: true, mime: true } },
-    quizzes: { where: { required: true, attempts: { none: { studentId, passed: true } } }, select: { id: true }, take: 1 },
+    quizzes: { where: { required: true, isPublished: true, status: 'READY', archivedAt: null, attempts: { none: { studentId, passed: true } } }, select: { id: true, versionGroupId: true } },
     assignments: { where: { submissions: { none: { studentId } } }, select: { id: true }, take: 1 },
     module: { select: { course: { select: { requireRequiredQuizzes: true, requireAllAssignments: true } } } },
   } });
   const files = lesson.files.filter(file => isReadingFile(file.mime));
   if (!files.length || files.some(file => !confirmed.some(record => record.resourceKey === file.id))) return 'the lesson reading';
   const { requireRequiredQuizzes, requireAllAssignments } = lesson.module.course;
-  if (requireRequiredQuizzes && lesson.quizzes.length) return 'the required quiz';
+  if (requireRequiredQuizzes && lesson.quizzes.length) {
+    const gids = lesson.quizzes.map(q => q.versionGroupId).filter((v): v is string => Boolean(v));
+    const passedGroups = gids.length
+      ? new Set((await tx.quizAttempt.findMany({
+          where: { studentId, passed: true, quiz: { versionGroupId: { in: gids } } },
+          select: { quiz: { select: { versionGroupId: true } } },
+        })).map(r => r.quiz.versionGroupId).filter(Boolean))
+      : new Set<string | null>();
+    if (lesson.quizzes.some(q => !q.versionGroupId || !passedGroups.has(q.versionGroupId))) {
+      return 'the required quiz';
+    }
+  }
   if (requireAllAssignments && lesson.assignments.length) return 'the required assignment';
   await tx.lessonProgress.upsert({ where: { studentId_lessonId: key }, update: {}, create: key });
 }

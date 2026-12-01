@@ -130,8 +130,10 @@ export async function inspectFile(name: string, buffer: Buffer, allowedExts?: st
     if (docXml) extracted = stripXmlText(docXml);
   } else if (ext === 'pptx' && archive) {
     const slideNames = Object.keys(archive.files)
-      .filter(k => /^ppt\/slides\/slide\d+\.xml$/i.test(k))
-      .sort();
+      .map(k => ({ k, match: k.match(/^ppt\/slides\/slide(\d+)\.xml$/i) }))
+      .filter((item): item is { k: string; match: RegExpMatchArray } => item.match !== null)
+      .sort((a, b) => Number(a.match[1]) - Number(b.match[1]))
+      .map(item => item.k);
     const parts: string[] = [];
     for (const sName of slideNames.slice(0, 60)) {
       const xml = await archive.file(sName)?.async('string').catch(() => '');

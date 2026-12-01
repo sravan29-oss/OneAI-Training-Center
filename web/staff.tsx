@@ -6,6 +6,7 @@ import { download, formatDate, unlockText, useAction, useData, type AccessState,
 import { AccessDenied, Data, Empty, Feedback, Heading, Meter, PageNotFound, PasswordField, Status, formValues } from './ui';
 import { blankQuestion, QuizFields } from './staff-content';
 import { VisualCourseBuilder } from './course-builder';
+import { AdminAssessmentQuickGenerator, AutoAssessmentSettingsPanel } from './assessments-admin';
 import { FacultyDoubtsPage } from './tutor-panel';
 
 type Action = ReturnType<typeof useAction>;
@@ -68,8 +69,8 @@ export function Staff({ courses, user }: { courses: Course[]; user: User }) {
     <Route path="courses/:courseId/studio/:lessonId" element={<ManageCourses courses={courses} admin={admin} />} />
     <Route path="lessons" element={<StaffLessonsIndex courses={courses} />} />
     <Route path="assignments" element={<ManageAssignments lessons={lessons} />} />
-    <Route path="quizzes" element={<ManageQuizzes lessons={lessons} />} />
-    <Route path="assessments" element={<ManageQuizzes lessons={lessons} />} />
+    <Route path="quizzes" element={<ManageQuizzes lessons={lessons} admin={admin} />} />
+    <Route path="assessments" element={<ManageQuizzes lessons={lessons} admin={admin} />} />
     <Route path="doubts" element={<><Heading title="Student questions & doubts" description="Filter lesson questions by student, course, week, day, or status and respond directly." /><FacultyDoubtsPage courses={courses} user={user} /></>} />
     <Route path="attendance" element={<Attendance lessons={lessons} />} />
     <Route path="users" element={admin ? <UsersPage courses={courses} /> : <AccessDenied role={user.roleName} required="Admin" nextPath={nextPath} />} />
@@ -245,9 +246,16 @@ function Grade({ user, submission, max }: { user: User; submission: Submission; 
   const [error, setError] = useState('');
   return <Form title={user.name + ' · ' + (submission.marks === null ? 'Awaiting evaluation' : 'Evaluated')} action={action} path={'/staff/submissions/' + submission.id} method="PATCH" build={data => ({ marks: Number(data.get('marks')), feedback: text(data, 'feedback') })}><p>{submission.answer}</p>{submission.fileName && <button type="button" className="button secondary" onClick={() => void download('/staff/submissions/' + submission.id + '/file', submission.fileName!).catch(failure => setError(failure.message))}><Download size={16} /> {submission.fileName}</button>}<Status error={error} /><label>Marks (maximum {max})<input name="marks" type="number" min={0} max={max} required defaultValue={submission.marks ?? ''} /></label><label>Feedback<textarea name="feedback" rows={3} required defaultValue={submission.feedback ?? ''} /></label></Form>;
 }
-function ManageQuizzes({ lessons }: { lessons: LessonSummary[] }) {
+function ManageQuizzes({ lessons, admin }: { lessons: LessonSummary[]; admin: boolean }) {
   const query = useData<StaffQuiz[]>('/staff/quizzes');
-  return <><Heading title="Assessment management" description="Set quiz questions, attempt limits, passing scores, and time limits." /><QuizEditor lessons={lessons} /><Data query={query}>{items => items.length ? <div className="stack">{items.map(item => <QuizEditor key={item.id} lessons={lessons} quiz={item} />)}</div> : <Empty>No quizzes are available.</Empty>}</Data></>;
+  return <>
+    <Heading title="Assessment management" description="Automatic AI-generated assessments from uploaded content, plus optional manual quiz controls." />
+    <AdminAssessmentQuickGenerator lessons={lessons} admin={admin} />
+    <div className="spaced">
+      <QuizEditor lessons={lessons} />
+    </div>
+    <Data query={query}>{items => items.length ? <div className="stack">{items.map(item => <QuizEditor key={item.id} lessons={lessons} quiz={item} />)}</div> : <Empty>No quizzes are available.</Empty>}</Data>
+  </>;
 }
 function QuizEditor({ lessons, quiz, lessonId }: { lessons: LessonSummary[]; quiz?: StaffQuiz; lessonId?: string }) {
   const action = useAction();
@@ -314,5 +322,5 @@ function SettingsPage() {
   const messages = useData<{ id: string; name: string; email: string; body: string; createdAt: string }[]>('/staff/contacts');
   const audit = useData<{ id: string; actor: { name: string }; action: string; target: string; createdAt: string }[]>('/staff/audit');
   const action = useAction();
-  return <><Heading title="System settings" description="Set certificate eligibility and review messages and account activity." /><Data query={settings}>{items => <Form title="Certificate attendance requirement" action={action} path="/staff/settings/certificateAttendancePercent" method="PUT" build={data => ({ value: Number(data.get('value')) })}><label>Minimum recorded attendance (%)<input name="value" type="number" required min={0} max={100} defaultValue={items.find(item => item.key === 'certificateAttendancePercent')?.value ?? '0'} /><small>Use 0 to disable the attendance threshold.</small></label></Form>}</Data><TeacherVoiceDiagnostics /><h2 className="spaced">Contact messages</h2><Data query={messages}>{items => items.length ? <div className="stack">{items.map(item => <article className="card" key={item.id}><strong>{item.name} · {item.email}</strong><p>{item.body}</p><small>{formatDate(item.createdAt)}</small></article>)}</div> : <Empty>No contact messages.</Empty>}</Data><h2 className="spaced">Audit log</h2><Data query={audit}>{items => items.length ? <div className="card list">{items.map(item => <div className="list-row" key={item.id}><div><strong>{item.action}</strong><small>{item.actor.name} · {item.target}</small></div><span>{formatDate(item.createdAt)}</span></div>)}</div> : <Empty>No audited actions yet.</Empty>}</Data></>;
+  return <><Heading title="System settings" description="Set certificate eligibility, automatic AI assessment defaults, and review messages and account activity." /><Data query={settings}>{items => <Form title="Certificate attendance requirement" action={action} path="/staff/settings/certificateAttendancePercent" method="PUT" build={data => ({ value: Number(data.get('value')) })}><label>Minimum recorded attendance (%)<input name="value" type="number" required min={0} max={100} defaultValue={items.find(item => item.key === 'certificateAttendancePercent')?.value ?? '0'} /><small>Use 0 to disable the attendance threshold.</small></label></Form>}</Data><AutoAssessmentSettingsPanel /><TeacherVoiceDiagnostics /><h2 className="spaced">Contact messages</h2><Data query={messages}>{items => items.length ? <div className="stack">{items.map(item => <article className="card" key={item.id}><strong>{item.name} · {item.email}</strong><p>{item.body}</p><small>{formatDate(item.createdAt)}</small></article>)}</div> : <Empty>No contact messages.</Empty>}</Data><h2 className="spaced">Audit log</h2><Data query={audit}>{items => items.length ? <div className="card list">{items.map(item => <div className="list-row" key={item.id}><div><strong>{item.action}</strong><small>{item.actor.name} · {item.target}</small></div><span>{formatDate(item.createdAt)}</span></div>)}</div> : <Empty>No audited actions yet.</Empty>}</Data></>;
 }

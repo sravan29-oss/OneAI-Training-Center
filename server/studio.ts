@@ -8,6 +8,19 @@ import { assessSectionReadiness, legacyContentToSections, isReadingSection, sect
 import { finishPath, pathState } from './studio-access.js';
 import { inspectFile, localObject, readStoredFile, removeFile, signedObject, storageConfiguredMode, storeFile } from './teaching-storage.js';
 import { syncNormalizedSections } from './studio-sync.js';
+import { triggerAutoAssessmentForTextLesson, triggerAutoAssessmentForUploadedFile } from './assessments.js';
+import { enqueueLessonAssessmentJob, ensureLessonAssessmentEnqueued } from './assessment-jobs.js';
+import { sha256Hex } from './content-extractor.js';
+
+function logAssessmentTriggerError(context: string, err: unknown) {
+  if (process.env.NODE_ENV === 'test') return null;
+  console.error(JSON.stringify({
+    event: 'auto_assessment_trigger_error',
+    context,
+    error: err instanceof Error ? err.message : 'unknown',
+  }));
+  return null;
+}
 
 export const studio = Router();
 const staff = roles('FACULTY', 'ADMIN');
@@ -242,10 +255,29 @@ studio.post('/courses/:id/resources', staff, route(async (req, res) => {
     ensure(lesson, 400, 'Selected lesson does not belong to this course.');
   }
   const count = await db.courseResource.count({ where: { courseId } });
-  res.status(201).json(await db.courseResource.create({
+  const created = await db.courseResource.create({
     data: { ...input, courseId, position: count + 1 },
     include: { lesson: { select: { id: true, day: true, title: true, module: { select: { position: true, title: true } } } } },
-  }));
+  });
+  let assessmentJob = null;
+  if (created.kind === 'VIDEO' && created.url && user.roleName === 'ADMIN') {
+    let targetLessonId = created.lessonId;
+    if (!targetLessonId) {
+      const courseLessons = await db.lesson.findMany({ where: { module: { courseId } }, select: { id: true }, take: 2 });
+      if (courseLessons.length === 1) targetLessonId = courseLessons[0].id;
+    }
+    if (targetLessonId) {
+      assessmentJob = await enqueueLessonAssessmentJob({
+        lessonId: targetLessonId,
+        contentId: created.id,
+        sourceKind: 'VIDEO_URL',
+        sourceName: created.title,
+        sourceHash: sha256Hex(created.url),
+        triggeredById: user.id,
+      }).catch(err => logAssessmentTriggerError('course_resource_video', err));
+    }
+  }
+  res.status(201).json({ ...created, assessmentJob });
 }));
 
 studio.post('/courses/:id/resources/upload', staff, upload.single('file'), route(async (req, res) => {
@@ -322,7 +354,23 @@ studio.post('/courses/:id/resources/upload', staff, upload.single('file'), route
         },
       });
     });
-    res.status(201).json(created);
+    let targetLessonId = created.lessonId;
+    if (!targetLessonId && user.roleName === 'ADMIN') {
+      const courseLessons = await db.lesson.findMany({ where: { module: { courseId } }, select: { id: true }, take: 2 });
+      if (courseLessons.length === 1) targetLessonId = courseLessons[0].id;
+    }
+    const assessmentJob = targetLessonId
+      ? await triggerAutoAssessmentForUploadedFile({
+          lessonId: targetLessonId,
+          contentId: created.teachingFileId || created.id,
+          sourceKind: created.teachingFileId ? 'FILE' : 'COURSE_RESOURCE',
+          sourceName: created.title || meta.name,
+          fileBuffer: req.file.buffer,
+          actorId: user.id,
+          actorRole: user.roleName,
+        }).catch(err => logAssessmentTriggerError('course_resource_upload', err))
+      : null;
+    res.status(201).json({ ...created, assessmentJob });
   } catch (error) {
     await removeFile(key).catch(() => {});
     throw error;
@@ -361,7 +409,18 @@ studio.post('/resources/:id/replace', staff, upload.single('file'), route(async 
       },
     });
     if (oldKey) await removeFile(oldKey).catch(() => {});
-    res.json(updated);
+    const assessmentJob = updated.lessonId
+      ? await triggerAutoAssessmentForUploadedFile({
+          lessonId: updated.lessonId,
+          contentId: updated.teachingFileId || updated.id,
+          sourceKind: updated.teachingFileId ? 'FILE' : 'COURSE_RESOURCE',
+          sourceName: updated.title || meta.name,
+          fileBuffer: req.file.buffer,
+          actorId: user.id,
+          actorRole: user.roleName,
+        }).catch(err => logAssessmentTriggerError('course_resource_replace', err))
+      : null;
+    res.json({ ...updated, assessmentJob });
   } catch (error) {
     await removeFile(newKey).catch(() => {});
     throw error;
@@ -568,7 +627,7 @@ studio.get('/lessons/:id/editor', staff, route(async (req, res) => {
       orderBy: { createdAt: 'desc' },
       take: 25,
     }),
-    db.quiz.findMany({ where: { lessonId: lesson.id }, select: { id: true, revision: true, _count: { select: { questions: true } } } }),
+    db.quiz.findMany({ where: { lessonId: lesson.id, archivedAt: null }, select: { id: true, revision: true, _count: { select: { questions: true } } } }),
     db.assignment.findMany({ where: { lessonId: lesson.id }, select: { id: true, title: true, instructions: true, instructionsTe: true } }),
     db.lessonPrerequisite.findMany({ where: { lessonId: lesson.id }, include: { prerequisiteLesson: { select: { id: true, day: true, title: true } } } }),
     db.lesson.findMany({ where: { module: { courseId: lesson.module.courseId }, id: { not: lesson.id } }, select: { id: true, day: true, title: true }, orderBy: { day: 'asc' } }),
@@ -673,7 +732,25 @@ studio.put('/lessons/:id/draft', staff, route(async (req, res) => {
     await syncNormalizedSections(tx, lesson.id, input.sections, false);
     return tx.lessonVersion.create({ data: { actorId: user.id, lessonId: lesson.id, sections: input.sections, action: 'DRAFT' } });
   });
-  res.json({ revision: version.id, state: 'DRAFT' });
+  let assessmentJob = await triggerAutoAssessmentForTextLesson({
+    lessonId: lesson.id,
+    actorId: user.id,
+    actorRole: user.roleName,
+  }).catch(err => logAssessmentTriggerError('lesson_draft_text', err));
+  if (!assessmentJob && user.roleName === 'ADMIN') {
+    const videoSec = input.sections.find(s => sectionCategory(s.kind) === 'video' && Boolean(s.url?.trim()));
+    if (videoSec?.url) {
+      assessmentJob = await enqueueLessonAssessmentJob({
+        lessonId: lesson.id,
+        contentId: 'section:' + videoSec.id,
+        sourceKind: 'VIDEO_URL',
+        sourceName: videoSec.title || lesson.title,
+        sourceHash: sha256Hex(videoSec.url),
+        triggeredById: user.id,
+      }).catch(err => logAssessmentTriggerError('lesson_draft_video', err));
+    }
+  }
+  res.json({ revision: version.id, state: 'DRAFT', assessmentJob });
 }));
 
 studio.post('/publication', staff, route(async (req, res) => {
@@ -695,7 +772,7 @@ studio.post('/publication', staff, route(async (req, res) => {
       const lesson = await tx.lesson.findFirst({
         where: { id: lessonId, module: { course: courseScope(user) } },
         include: {
-          _count: { select: { quizzes: true, assignments: true } },
+          _count: { select: { quizzes: { where: { archivedAt: null } }, assignments: true } },
           files: { select: { id: true, mime: true } },
         },
       });
@@ -740,6 +817,11 @@ studio.post('/publication', staff, route(async (req, res) => {
       await audit(tx, user, 'lesson.' + action.toLowerCase(), lessonId);
     }
   });
+  if (action === 'PUBLISHED' && process.env.NODE_ENV !== 'test') {
+    for (const lessonId of new Set(lessonIds)) {
+      void ensureLessonAssessmentEnqueued(lessonId, user.id).catch(err => logAssessmentTriggerError('lesson_publish', err));
+    }
+  }
   res.status(204).end();
 }));
 
@@ -774,7 +856,17 @@ studio.post('/lessons/:id/files', staff, (req, res, next) => {
       },
       select: fileMeta,
     });
-    res.status(201).json(created);
+    const user = actor(res);
+    const assessmentJob = await triggerAutoAssessmentForUploadedFile({
+      lessonId: req.params.id,
+      contentId: created.id,
+      sourceKind: 'FILE',
+      sourceName: created.title || metadata.name,
+      fileBuffer: req.file.buffer,
+      actorId: user.id,
+      actorRole: user.roleName,
+    }).catch(err => logAssessmentTriggerError('lesson_file_upload', err));
+    res.status(201).json({ ...created, assessmentJob });
   } catch (error) {
     await removeFile(key);
     throw error;
@@ -845,7 +937,16 @@ studio.post('/files/:id/replace', staff, (req, res, next) => {
       select: fileMeta,
     });
     await removeFile(existing.objectKey).catch(() => {});
-    res.json(updated);
+    const assessmentJob = await triggerAutoAssessmentForUploadedFile({
+      lessonId: existing.lessonId,
+      contentId: updated.id,
+      sourceKind: 'FILE',
+      sourceName: updated.title || metadata.name,
+      fileBuffer: req.file.buffer,
+      actorId: actor(res).id,
+      actorRole: actor(res).roleName,
+    }).catch(err => logAssessmentTriggerError('lesson_file_replace', err));
+    res.json({ ...updated, assessmentJob });
   } catch (error) {
     await removeFile(newKey).catch(() => {});
     throw error;
@@ -1105,6 +1206,10 @@ studio.put('/lessons/:id/videos/:sectionId/progress', student, route(async (req,
 
     return finishPath(user.id, lesson.id, tx);
   });
+
+  if (input.confirmed === true && process.env.NODE_ENV !== 'test') {
+    void ensureLessonAssessmentEnqueued(lesson.id).catch(err => logAssessmentTriggerError('video_confirm', err));
+  }
 
   res.json({ waiting: state.waiting, overallProgress: state.overallProgress });
 }));

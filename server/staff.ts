@@ -8,7 +8,10 @@ import { validateReadingPrerequisite } from './course-reading.js';
 import { lessonContent } from '../shared/content.js';
 import { finishPath } from './studio-access.js';
 import { curriculumQuality, difficulties } from '../shared/curriculum-quality.js';
+import { assessmentPublishModes, autoAssessmentPolicySchema } from '../shared/assessment.js';
 import { readStoredFile, removeFile } from './teaching-storage.js';
+import { ensureCourseAssessmentsEnqueued, ensureLessonAssessmentEnqueued, getAutoAssessmentConfig, saveAutoAssessmentConfig } from './assessment-jobs.js';
+import { triggerAutoAssessmentForTextLesson } from './assessments.js';
 
 export const staff = Router();
 staff.use(verifyLogin, roles('FACULTY', 'ADMIN'));
@@ -34,7 +37,7 @@ staff.get('/overview', route(async (_req, res) => {
     db.course.count({ where: scope }),
     db.lesson.count({ where: { module: { course: scope } } }),
     db.assignment.count({ where: { lesson: { module: { course: scope } } } }),
-    db.quiz.count({ where: { lesson: { module: { course: scope } } } }),
+    db.quiz.count({ where: { archivedAt: null, lesson: { module: { course: scope } } } }),
     db.lessonProgress.groupBy({ by: ['lessonId'], where: assignedStudentLessons, _count: true }),
     db.attendance.groupBy({ by: ['status'], where: assignedStudentLessons, _count: true }),
     user.roleName === 'ADMIN' ? db.faculty.count() : Promise.resolve(undefined),
@@ -298,9 +301,14 @@ staff.patch('/courses/:id', admin, route(async (req, res) => {
       include: staffCourseInclude,
     });
     await audit(tx, actor(res), nextStatus !== existing.status ? 'course.status_' + nextStatus.toLowerCase() : 'course.update', course.id);
-    return { course, obsoleteThumbnailKey: thumbnailChanged ? existing.thumbnailFileKey : null };
+    return { course, obsoleteThumbnailKey: thumbnailChanged ? existing.thumbnailFileKey : null, becamePublished: nextPublished && !existing.published };
   });
   if (result.obsoleteThumbnailKey) await removeFile(result.obsoleteThumbnailKey).catch(() => {});
+  if (result.becamePublished && process.env.NODE_ENV !== 'test') {
+    void ensureCourseAssessmentsEnqueued(result.course.id, actor(res).id).catch(err => {
+      console.error(JSON.stringify({ event: 'course_publish_assessment_error', courseId: result.course.id, error: err instanceof Error ? err.message : 'unknown' }));
+    });
+  }
   res.json(result.course);
 }));
 
@@ -315,9 +323,25 @@ staff.patch('/modules/:id', admin, route(async (req, res) => {
 
 const lessonInput = z.object({ title: label, day: numeric(1, 730), content: lessonContent });
 staff.post('/modules/:id/lessons', route(async (req, res) => {
-  const module = await db.courseModule.findFirst({ where: { id: req.params.id, course: courseScope(actor(res)) } });
+  const user = actor(res);
+  const module = await db.courseModule.findFirst({ where: { id: req.params.id, course: courseScope(user) } });
   ensure(module, 404, 'Module unavailable');
-  res.status(201).json(await db.lesson.create({ data: { ...lessonInput.parse(req.body), moduleId: module.id } }));
+  const created = await db.lesson.create({ data: { ...lessonInput.parse(req.body), moduleId: module.id } });
+  let assessmentJob = await triggerAutoAssessmentForTextLesson({
+    lessonId: created.id,
+    actorId: user.id,
+    actorRole: user.roleName,
+  }).catch(err => {
+    if (process.env.NODE_ENV !== 'test') {
+      console.error(JSON.stringify({ event: 'lesson_create_assessment_error', lessonId: created.id, error: err instanceof Error ? err.message : 'unknown' }));
+    }
+    return null;
+  });
+  if (!assessmentJob && process.env.NODE_ENV !== 'test') {
+    const fallback = await ensureLessonAssessmentEnqueued(created.id, user.id).catch(() => null);
+    if (fallback && 'job' in fallback && fallback.job) assessmentJob = { skipped: false, deduplicated: false, job: fallback.job };
+  }
+  res.status(201).json({ ...created, assessmentJob });
 }));
 const lessonEdits = lessonContent.partial().extend({
   introductionTe: lessonContent.shape.introductionTe.nullable(),
@@ -334,10 +358,11 @@ const lessonEdits = lessonContent.partial().extend({
 }).strict();
 
 staff.patch('/lessons/:id', route(async (req, res) => {
-  const lesson = await accessibleLesson(actor(res), req.params.id);
+  const user = actor(res);
+  const lesson = await accessibleLesson(user, req.params.id);
   const { contentEdits, ...data } = lessonInput.partial().extend({ contentEdits: lessonEdits.optional() }).parse(req.body);
   ensure(!contentEdits || !data.content, 400, 'Send either complete content or lesson edits.');
-  res.json(await serializable(async tx => {
+  const updated = await serializable(async tx => {
     if (contentEdits && Object.keys(contentEdits).length) {
       const { content } = await tx.lesson.findUniqueOrThrow({ where: { id: lesson.id }, select: { content: true } });
       const merged = content && typeof content === 'object' && !Array.isArray(content) ? { ...content } : {};
@@ -348,7 +373,15 @@ staff.patch('/lessons/:id', route(async (req, res) => {
       return tx.lesson.update({ where: { id: lesson.id }, data: { ...data, content: merged } });
     }
     return tx.lesson.update({ where: { id: lesson.id }, data });
-  }));
+  });
+  if (data.content || (contentEdits && Object.keys(contentEdits).length)) {
+    void triggerAutoAssessmentForTextLesson({ lessonId: lesson.id, actorId: user.id, actorRole: user.roleName }).catch(err => {
+      if (process.env.NODE_ENV !== 'test') {
+        console.error(JSON.stringify({ event: 'lesson_patch_assessment_error', lessonId: lesson.id, error: err instanceof Error ? err.message : 'unknown' }));
+      }
+    });
+  }
+  res.json(updated);
 }));
 
 const assignmentInput = z.object({ title: label, instructions: body, instructionsTe: body.nullable().optional(), dueAt: date.nullable(), maxMarks: numeric(1, 1000) });
@@ -414,13 +447,25 @@ function quizQuestions(questions: z.infer<typeof quizInput>['questions'], revisi
 }
 staff.get('/quizzes', route(async (req, res) => {
   const lessonId = id.optional().parse(req.query.lessonId);
-  const quizzes = await db.quiz.findMany({ where: { lessonId, lesson: { module: { course: courseScope(actor(res)) } } }, include: quizInclude, orderBy: { lesson: { day: 'asc' } } });
+  const quizzes = await db.quiz.findMany({ where: { lessonId, archivedAt: null, lesson: { module: { course: courseScope(actor(res)) } } }, include: quizInclude, orderBy: { lesson: { day: 'asc' } } });
   res.json(quizzes.map(quiz => ({ ...quiz, questions: quiz.questions.filter(question => question.revision === quiz.revision) })));
 }));
 staff.post('/lessons/:id/quizzes', route(async (req, res) => {
   const lesson = await accessibleLesson(actor(res), req.params.id);
   const { questions, ...data } = quizInput.parse(req.body);
-  res.status(201).json(await db.quiz.create({ data: { ...data, lessonId: lesson.id, questions: { create: quizQuestions(questions) } } }));
+  res.status(201).json(await db.quiz.create({
+    data: {
+      ...data,
+      lessonId: lesson.id,
+      moduleId: lesson.moduleId,
+      courseId: lesson.module.courseId,
+      generationSource: 'MANUAL',
+      status: 'READY',
+      isPublished: true,
+      totalMarks: questions.length,
+      questions: { create: quizQuestions(questions) },
+    },
+  }));
 }));
 staff.patch('/quizzes/:id', route(async (req, res) => {
   const { questions, ...data } = quizInput.partial().parse(req.body);
@@ -514,6 +559,17 @@ staff.put('/settings/certificateAttendancePercent', admin, route(async (req, res
     await audit(tx, actor(res), 'settings.update', key);
     return setting;
   }));
+}));
+staff.get('/settings/auto-assessment', admin, route(async (_req, res) => {
+  res.json(await getAutoAssessmentConfig());
+}));
+staff.put('/settings/auto-assessment', admin, route(async (req, res) => {
+  const input = z.object({
+    enabled: z.boolean().optional(),
+    publishMode: z.enum(assessmentPublishModes).optional(),
+    policy: autoAssessmentPolicySchema.partial().optional(),
+  }).parse(req.body);
+  res.json(await saveAutoAssessmentConfig(actor(res).id, input));
 }));
 staff.get('/contacts', admin, route(async (_req, res) => res.json(await db.contactMessage.findMany({ orderBy: { createdAt: 'desc' }, take: 100 }))));
 staff.get('/audit', admin, route(async (_req, res) => res.json(await db.auditLog.findMany({ orderBy: { createdAt: 'desc' }, take: 100, include: { actor: { select: { name: true } } } }))));

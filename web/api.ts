@@ -1,6 +1,7 @@
-import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient, type QueryClient, type UseQueryOptions } from '@tanstack/react-query';
 import { useState } from 'react';
 import { readAccessTokenExpiry } from '../shared/session';
+import type { AssessmentPublishMode, AutoAssessmentPolicy, CodingSpec, ContentProcessingJobStatus } from '../shared/assessment';
 import type { LessonContent } from '../shared/content';
 import type { ReadinessSummary, Resource, Section } from '../shared/studio';
 
@@ -123,15 +124,140 @@ export type Lesson = Omit<LessonSummary, 'progress'> & {
   readingConfirmed?: boolean;
   assignments: Assignment[];
   quizzes: Quiz[];
+  assessmentJobStatus?: { id: string; status: string; progress: number; sourceName: string; updatedAt: string } | null;
   bookmark: unknown;
   progress: { completedAt: string } | null;
 };
+export type StudentAssessmentStatus = {
+  pendingCount: number;
+  awaitingTranscriptCount: number;
+  jobs: {
+    id: string;
+    courseId: string;
+    lessonId: string;
+    status: ContentProcessingJobStatus;
+    progress: number;
+    sourceName: string;
+    courseTitle: string;
+    lessonDay: number;
+    lessonTitle: string;
+    updatedAt: string;
+  }[];
+};
 export type Submission = { id: string; answer: string; fileName: string | null; marks: number | null; feedback: string | null; gradedAt?: string | null; submittedAt: string };
 export type Assignment = { id: string; title: string; instructions: string | null; instructionsTe?: string | null; dueAt: string | null; maxMarks: number; lesson?: LessonSummary; submissions?: Submission[]; access?: AccessState };
-export type Attempt = { id: string; number: number; deadline: string; submittedAt: string | null; score: number | null; passed: boolean | null };
-export type Quiz = { id: string; title: string; passPercent: number; maxAttempts: number; durationSeconds: number; required: boolean; attempts: Attempt[]; lesson?: LessonSummary; access?: AccessState };
+export type Attempt = {
+  id: string;
+  number: number;
+  deadline: string;
+  submittedAt: string | null;
+  score: number | null;
+  earnedMarks?: number;
+  totalMarks?: number;
+  passed: boolean | null;
+  gradingStatus?: 'AUTO_GRADED' | 'PENDING_REVIEW' | 'EVALUATED';
+  draftAnswers?: Record<string, string | { optionId?: string; textAnswer?: string }>;
+};
+export type Quiz = {
+  id: string;
+  title: string;
+  passPercent: number;
+  maxAttempts: number;
+  durationSeconds: number;
+  required: boolean;
+  totalMarks?: number;
+  revision?: number;
+  generationSource?: string;
+  language?: string;
+  questionCount?: number;
+  questionTypes?: string[];
+  difficultyCounts?: { FOUNDATION: number; INTERMEDIATE: number; ADVANCED: number };
+  archivedVersion?: boolean;
+  courseId?: string;
+  courseTitle?: string;
+  moduleTitle?: string;
+  attempts: Attempt[];
+  lesson?: LessonSummary;
+  access?: AccessState;
+};
 export type Option = { id: string; text: string; correct?: boolean };
-export type Question = { id: string; text: string; explanation?: string; difficulty?: string; options: Option[] };
+export type Question = {
+  id: string;
+  position?: number;
+  questionType?: string;
+  difficulty?: string;
+  marks?: number;
+  topic?: string;
+  sourceReference?: string;
+  text: string;
+  explanation?: string;
+  correctAnswerText?: string;
+  rubric?: string;
+  codingSpec?: CodingSpec | null;
+  options: Option[];
+};
+export type ContentProcessingJobItem = {
+  id: string;
+  courseId: string;
+  moduleId: string;
+  lessonId: string;
+  contentId: string | null;
+  sourceKind: string;
+  sourceName: string;
+  assessmentId: string | null;
+  status: ContentProcessingJobStatus;
+  progress: number;
+  stageMessage: string;
+  errorMessage: string | null;
+  limitations?: string[];
+  retryCount: number;
+  durationMs: number | null;
+  createdAt: string;
+  completedAt: string | null;
+  lesson?: { id: string; day: number; title: string };
+  assessment?: {
+    id: string;
+    title: string;
+    revision: number;
+    isPublished: boolean;
+    status: string;
+    totalMarks: number;
+    generationSource?: string;
+  } | null;
+};
+export type AdminAssessmentItem = {
+  id: string;
+  courseId?: string | null;
+  moduleId?: string | null;
+  lessonId: string;
+  title: string;
+  generationSource: string;
+  status: string;
+  durationSeconds: number;
+  passPercent: number;
+  maxAttempts: number;
+  totalMarks: number;
+  required: boolean;
+  isPublished: boolean;
+  revision: number;
+  versionGroupId?: string | null;
+  archivedAt?: string | null;
+  language: string;
+  learningObjectives?: string[];
+  keyConcepts?: string[];
+  createdAt: string;
+  updatedAt: string;
+  lesson?: { id: string; day: number; title: string };
+  course?: { id: string; title: string } | null;
+  module?: { id: string; position: number; title: string } | null;
+  _count?: { attempts: number };
+  questions: Question[];
+};
+export type AutoAssessmentConfigItem = {
+  enabled: boolean;
+  publishMode: AssessmentPublishMode;
+  policy: AutoAssessmentPolicy;
+};
 export type Certificate = { id: string; studentName: string; courseTitle: string; duration: number; issuedAt: string; revokedAt?: string | null };
 export type Session = { user: User; accessToken: string };
 export type StudioEditorData = {
@@ -467,7 +593,11 @@ export async function uploadWithProgress<T>(path: string, data: FormData, onProg
   });
 }
 
-export const useData = <T,>(path: string, enabled = true, refetchInterval?: number) =>
+export const useData = <T,>(
+  path: string,
+  enabled = true,
+  refetchInterval?: UseQueryOptions<T>['refetchInterval'],
+) =>
   useQuery({
     queryKey: [path],
     queryFn: () => api<T>(path),

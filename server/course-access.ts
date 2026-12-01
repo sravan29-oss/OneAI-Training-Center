@@ -11,7 +11,13 @@ export const lessonSummary = {
   managed: true,
   draftState: true,
   aiGenerated: true,
-  _count: { select: { assignments: true, quizzes: true, files: true } },
+  _count: {
+    select: {
+      assignments: true,
+      quizzes: { where: { isPublished: true, status: 'READY', archivedAt: null } },
+      files: true,
+    },
+  },
 } as const;
 
 export function releaseStates(

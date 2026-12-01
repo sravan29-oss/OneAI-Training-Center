@@ -56,6 +56,7 @@ import { blankQuestion, CurriculumQualityReport, LessonFields, QuizFields, readL
 import { Data, Empty, Feedback, PageNotFound, Status, formValues } from './ui';
 import { videoSource } from '../shared/studio';
 import { CourseThumbnail, cropThumbnailImage } from './course-thumbnail';
+import { LessonAutoAssessmentPanel } from './assessments-admin';
 
 type StaffQuiz = {
   id: string;
@@ -880,6 +881,7 @@ function CourseBuilderCard({
         <>
           <CourseBuilderForm course={course} courses={courses} expanded={editOpen} onExpandedChange={setEditOpen} />
           <CourseResourcesPanel course={course} open={resourcesOpen} onToggle={setResourcesOpen} />
+          {resourcesOpen && <LessonAutoAssessmentPanel courseId={course.id} admin={admin} />}
           <details className="card expandable">
             <summary>Add weekly module</summary>
             <form
@@ -951,11 +953,15 @@ function CourseResourcesPanel({ course, open, onToggle }: { course: Course; open
       if (lessonId) fd.append('lessonId', lessonId);
       fd.append('published', String(published));
       fd.append('downloadable', String(downloadable));
-      await uploadWithProgress('/studio/courses/' + course.id + '/resources/upload', fd, setProgress);
+      const uploaded = await uploadWithProgress<{ assessmentJob?: { deduplicated?: boolean; job?: unknown } | null }>('/studio/courses/' + course.id + '/resources/upload', fd, setProgress);
       setSelectedFile(null);
       setTitle('');
       setDescription('');
-      setMessage('Uploaded resource.');
+      setMessage(
+        uploaded?.assessmentJob?.job && !uploaded.assessmentJob.deduplicated
+          ? 'Uploaded resource and started automatic AI assessment generation.'
+          : 'Uploaded resource.',
+      );
       void cache.invalidateQueries();
     } catch (err) {
       setError((err as Error).message);
@@ -1913,6 +1919,8 @@ export function LessonStudioWorkspace({
           ) : (
             <Empty>Add a section on the left to start authoring this lesson.</Empty>
           )}
+
+          <LessonAutoAssessmentPanel lessonId={lessonId} admin={admin} />
 
           <LessonActivities lessonId={lessonId} />
 
