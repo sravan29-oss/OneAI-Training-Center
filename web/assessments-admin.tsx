@@ -603,7 +603,7 @@ export function AdminAssessmentQuickGenerator({ lessons, admin }: { lessons: Les
         <div className="actions">
           <Sparkles size={18} />
           <div>
-            <strong>AI Automatic Assessment Generator</strong>
+            <strong>Generate from an existing lesson</strong>
             <small>Select any lesson with uploaded files or text content to generate or regenerate a validated assessment automatically.</small>
           </div>
         </div>

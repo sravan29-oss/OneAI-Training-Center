@@ -1,15 +1,53 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { dayLearningPolicySchema, dayMaterialSchema } from '../shared/day-learning.js';
+import { dayLearningPolicySchema, dayMaterialSchema, lessonGenerationResultSchema, materialGenerationInput, materialGenerationOptions } from '../shared/day-learning.js';
 import { actor, audit, courseScope, db, ensure, id, label, roles, route, serializable, studentScope } from './core.js';
 import { enqueueDayLearning } from './assessment-jobs.js';
-import { daySourceHash, daySourceKind, daySourceSnapshot } from './day-learning-sources.js';
+import { daySourceHash, daySourceKind, daySourceSnapshot, selectedDayMaterials } from './day-learning-sources.js';
+import { courseMaterialInventory, materialGenerationJobs, planCourseMaterialGeneration } from './course-material-generation.js';
 import { videoSource } from '../shared/studio.js';
 
 export const dayLearningStaff = Router();
 const staff = roles('FACULTY', 'ADMIN');
 const admin = roles('ADMIN');
 const latestJobOrder = [{ createdAt: 'desc' }, { id: 'desc' }] as const;
+
+dayLearningStaff.get('/courses/:id/material-generation', staff, route(async (req, res) => {
+  const courseId = id.parse(req.params.id);
+  const course = await db.course.findFirst({
+    where: { id: courseId, archived: false, ...courseScope(actor(res)) },
+    select: { id: true, title: true, modules: { orderBy: { position: 'asc' }, select: { id: true, title: true, position: true } } },
+  });
+  ensure(course, 404, 'Course unavailable.');
+  const [sources, jobs] = await Promise.all([courseMaterialInventory(db, courseId), materialGenerationJobs(courseId)]);
+  res.json({
+    course,
+    sources: sources.map(({ fingerprint, ...source }) => source),
+    jobs: jobs.map(({ configSnapshot, lesson, ...job }) => ({
+      ...job, day: lesson.day, title: lesson.title, visible: lesson.visible,
+      ...materialGenerationOptions.parse((configSnapshot as { generation?: unknown })?.generation ?? {}),
+    })),
+  });
+}));
+
+dayLearningStaff.post('/courses/:id/material-generation', staff, route(async (req, res) => {
+  const result = await planCourseMaterialGeneration(actor(res), id.parse(req.params.id), materialGenerationInput.parse(req.body));
+  res.status(202).json(result);
+}));
+
+dayLearningStaff.post('/material-generation/jobs/:id/retry', staff, route(async (req, res) => {
+  const user = actor(res);
+  const prior = await db.contentProcessingJob.findFirst({
+    where: { id: id.parse(req.params.id), sourceKind: daySourceKind, course: courseScope(user) },
+    include: { lesson: { select: { dayLearningMaterial: true } } },
+  });
+  ensure(prior && dayMaterialSchema.safeParse(prior.lesson.dayLearningMaterial).data?.generationKey, 404, 'Material generation job unavailable.');
+  ensure(['FAILED', 'AWAITING_TRANSCRIPT', 'CANCELLED', 'READY'].includes(prior.status), 409, 'This job is still processing.');
+  const options = materialGenerationOptions.parse((prior.configSnapshot as { generation?: unknown })?.generation ?? {});
+  const result = await enqueueDayLearning(prior.lessonId, user.id, true, options);
+  ensure(result?.job, 422, 'Add the source materials before retrying.');
+  res.status(202).json({ id: result.job.id });
+}));
 
 dayLearningStaff.get('/courses/:id/day-learning', staff, route(async (req, res) => {
   const user = actor(res);
@@ -62,6 +100,8 @@ dayLearningStaff.put('/courses/:id/day-learning', staff, route(async (req, res) 
     ensure(course, 404, 'Course unavailable.');
     const existingLessons = course.modules.flatMap(module => module.lessons);
     ensure(!existingLessons.some(lesson => !lesson.dayLearningMaterial), 409, 'This course already contains individually authored lessons.');
+    ensure(!existingLessons.some(lesson => dayMaterialSchema.safeParse(lesson.dayLearningMaterial).data?.generationKey),
+      409, 'Manage uploaded material plans in Assessments.');
     ensure(days.length >= existingLessons.length, 409, 'Existing days cannot be removed from setup.');
     ensure(days.length <= course.duration, 400, 'The number of lesson days exceeds the course duration.');
     await tx.course.update({ where: { id: courseId }, data: {
@@ -94,24 +134,57 @@ dayLearningStaff.post('/courses/:id/day-learning/publish', admin, route(async (r
     const course = await tx.course.findFirst({ where: { id: courseId, archived: false, isSystemSeed: false, ...courseScope(user) } });
     ensure(course?.dayLearningPolicy, 404, 'Day-wise course unavailable.');
     const policy = dayLearningPolicySchema.parse(course.dayLearningPolicy);
-    const lessons = await tx.lesson.findMany({ where: { module: { courseId } }, orderBy: { day: 'asc' } });
+    const input = z.object({ lessonIds: z.array(id).min(1).max(100).optional() }).parse(req.body ?? {});
+    const all = await tx.lesson.findMany({ where: { module: { courseId } }, orderBy: { day: 'asc' } });
+    const generated = all.filter(lesson => lesson.dayLearningMaterial);
+    const lessons = input.lessonIds ? generated.filter(lesson => input.lessonIds!.includes(lesson.id)) : generated;
+    ensure(!input.lessonIds || lessons.length === new Set(input.lessonIds).size, 404, 'Selected day is outside this course.');
+    if (input.lessonIds) {
+      const lastDay = Math.max(...lessons.map(lesson => lesson.day));
+      ensure(!generated.some(day => day.day < lastDay && !day.visible && !input.lessonIds!.includes(day.id)), 409, 'Publish earlier generated days first.');
+    }
     ensure(lessons.length, 409, 'Configure at least one day before publishing.');
     for (const lesson of lessons) {
       await tx.$queryRaw`SELECT id FROM "Lesson" WHERE id = ${lesson.id} FOR UPDATE`;
-      const job = await tx.contentProcessingJob.findFirst({
-        where: { lessonId: lesson.id, sourceKind: daySourceKind },
-        orderBy: [...latestJobOrder], include: { assessment: { select: { id: true, status: true, preparedLesson: true } } },
-      });
-      ensure(lesson.dayLearningMaterial && job?.status === 'READY' && job.assessment?.status === 'READY' && job.assessment.preparedLesson,
-        409, `Day ${lesson.day} needs a prepared lesson and validated assessment before publishing.`);
       const material = dayMaterialSchema.parse(lesson.dayLearningMaterial);
       const sources = await daySourceSnapshot(tx, lesson.id, material);
-      ensure(daySourceHash(lesson.title, policy, material, sources) === job.sourceHash, 409, `Generate Day ${lesson.day} again using the current materials before publishing.`);
+      const sourceHash = daySourceHash(lesson.title, policy, material, sources);
+      const jobs = await tx.contentProcessingJob.findMany({
+        where: { lessonId: lesson.id, sourceKind: daySourceKind, sourceHash, status: 'READY' },
+        orderBy: [...latestJobOrder], include: { assessment: { select: { id: true, status: true, preparedLesson: true, archivedAt: true } } },
+      });
+      const job = jobs.find(entry => entry.assessment?.status === 'READY' && !entry.assessment.archivedAt);
+      const assessmentLanguage = materialGenerationOptions.parse((job?.configSnapshot as { generation?: unknown })?.generation ?? {}).language;
+      const draft = jobs.find(entry => entry.generationResult &&
+        materialGenerationOptions.parse((entry.configSnapshot as { generation?: unknown })?.generation ?? {}).language === assessmentLanguage);
+      const learned = lessonGenerationResultSchema.safeParse(draft?.generationResult);
+      ensure(job?.assessment && (job.assessment.preparedLesson || learned.success),
+        409, `Day ${lesson.day} needs a prepared lesson and validated assessment from its current materials before publishing.`);
+      if (material.sources?.length) {
+        const inputs = await selectedDayMaterials(tx, lesson.id, material);
+        ensure(inputs.length === material.sources.length && inputs.every(source => source.published), 409, `Publish every source file for Day ${lesson.day} first.`);
+        const usesStandalonePrerequisite = await tx.course.count({ where: { prerequisiteCourseId: courseId } });
+        if (!usesStandalonePrerequisite && (!course.published || all.every(item => item.dayLearningMaterial) && all.some(item => item.visible))) {
+          await tx.courseResource.updateMany({
+            where: { courseId, lessonId: null, id: { in: inputs.filter(source => source.kind === 'RESOURCE').map(source => source.id) } },
+            data: { lessonId: lesson.id },
+          });
+        }
+      }
       await tx.quiz.updateMany({
         where: { lessonId: lesson.id, generationSource: 'AI_DAY', id: { not: job.assessment.id }, archivedAt: null },
         data: { archivedAt: new Date(), isPublished: false },
       });
-      await tx.quiz.update({ where: { id: job.assessment.id }, data: { isPublished: true, archivedAt: null } });
+      await tx.quiz.update({ where: { id: job.assessment.id }, data: {
+        isPublished: true, archivedAt: null,
+        ...(!job.assessment.preparedLesson && learned.success && {
+          preparedLesson: { ...learned.data.lesson, material: {
+            description: material.description, objectives: material.objectives, topics: material.topics, minutes: material.minutes,
+            videos: material.videos.map(({ url }) => ({ url })),
+          } },
+          learningObjectives: learned.data.learningObjectives, keyConcepts: learned.data.keyConcepts,
+        }),
+      } });
       await tx.lesson.update({
         where: { id: lesson.id },
         data: { visible: true, draftState: 'PUBLISHED', publishedAt: lesson.publishedAt ?? new Date() },

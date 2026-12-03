@@ -14,7 +14,7 @@ type DayLearning = {
   materialsReady: boolean;
   videos: { id: string; title: string; url: string; fileId: string; watchedSeconds: number; percent: number; required: number }[];
   pdfs: { id: string; title: string; required: number; viewed: number }[];
-  files: { id: string; title: string; name: string; mime: string; description: string; downloadable: boolean; bytes: number }[];
+  files: { id: string; kind?: 'RESOURCE' | 'FILE'; title: string; name: string; mime: string; description: string; downloadable: boolean; bytes: number }[];
   latestJob?: { status: string; progress: number };
   finishedAt: string | null;
   completedAt: string | null;
@@ -73,6 +73,7 @@ export function DayLearningPage({ lesson, courses }: { lesson: Lesson; courses: 
     const files: PathStepFile[] = data.files.map(file => ({
       ...file, fileId: file.id, title: file.title || file.name, visible: true, download: file.downloadable,
       language: 'Both',
+      linkPath: file.kind === 'RESOURCE' ? '/studio/resources/' + encodeURIComponent(file.id) + '/link' : undefined,
     }));
     const state = data.latestJob?.status ?? '';
     return <div className="stack spaced">
@@ -95,7 +96,7 @@ export function DayLearningPage({ lesson, courses }: { lesson: Lesson; courses: 
         return file && <article className="card stack" key={pdf.id}>
           <h2>{pdf.title}</h2>
           {pdf.required > 0 && <p>{pdf.viewed} of {pdf.required} required pages viewed</p>}
-          <PdfViewer file={file} lessonId={lesson.id} onReadingView={refresh} />
+          <PdfViewer file={file} linkPath={file.linkPath} lessonId={lesson.id} onReadingView={refresh} />
         </article>;
       })}
       {data.videos.map(video => <article className="card stack" key={video.id}>

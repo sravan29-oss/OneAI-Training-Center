@@ -13,6 +13,11 @@ export const dayLearningPolicySchema = z.object({
 export type DayLearningPolicy = z.infer<typeof dayLearningPolicySchema>;
 
 export const dayMaterialSchema = z.object({
+  generationKey: z.string().max(160).optional(),
+  sources: z.array(z.object({
+    kind: z.enum(['RESOURCE', 'FILE']),
+    id: z.string().min(1).max(100),
+  })).max(100).optional(),
   description: z.string().trim().max(8000).default(''),
   objectives: z.string().trim().max(4000).default(''),
   topics: z.string().trim().max(4000).default(''),
@@ -35,3 +40,25 @@ export const preparedLessonSchema = z.object({
 });
 
 export type PreparedLesson = z.infer<typeof preparedLessonSchema>;
+
+export const materialGenerationOptions = z.object({
+  output: z.enum(['LEARNING', 'ASSESSMENT', 'BOTH']).default('BOTH'),
+  language: z.enum(['auto', 'English', 'Telugu', 'Tenglish']).default('auto'),
+});
+
+export type MaterialGenerationOptions = z.infer<typeof materialGenerationOptions>;
+
+export const materialGenerationInput = materialGenerationOptions.extend({
+  scope: z.enum(['COURSE', 'DAY', 'FILE']),
+  day: z.number().int().min(1).max(730).optional(),
+  moduleId: z.string().min(1).max(100).optional(),
+  sourceId: z.string().min(1).max(100).optional(),
+});
+
+export type MaterialGenerationInput = z.infer<typeof materialGenerationInput>;
+
+export const lessonGenerationResultSchema = z.object({
+  lesson: preparedLessonSchema,
+  learningObjectives: z.array(z.string().trim().min(3).max(300)).min(1).max(12),
+  keyConcepts: z.array(z.string().trim().min(2).max(200)).min(1).max(20),
+});

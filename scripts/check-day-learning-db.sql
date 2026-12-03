@@ -4,6 +4,9 @@ SELECT count(*) FILTER (WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL
        max(finished_at) FILTER (
          WHERE migration_name = '20261203000000_day_learning' AND rolled_back_at IS NULL
        ) AS day_learning_applied_at,
+       max(finished_at) FILTER (
+         WHERE migration_name = '20261203010000_course_material_generation' AND rolled_back_at IS NULL
+       ) AS material_generation_applied_at,
        count(*) FILTER (WHERE finished_at IS NULL AND rolled_back_at IS NULL) AS unfinished_migrations
 FROM public._prisma_migrations;
 
@@ -13,8 +16,8 @@ WITH expected_fields(table_name, columns) AS (
     ('CourseModule', ARRAY['courseId', 'position']),
     ('Lesson', ARRAY['moduleId', 'day', 'visible', 'dayLearningMaterial']),
     ('TeachingFile', ARRAY['lessonId', 'objectKey', 'mime', 'published', 'contentDigest', 'pageCount']),
-    ('CourseResource', ARRAY['courseId', 'lessonId', 'teachingFileId']),
-    ('ContentProcessingJob', ARRAY['courseId', 'moduleId', 'lessonId', 'assessmentId', 'sourceHash', 'configSnapshot', 'status', 'retryCount']),
+    ('CourseResource', ARRAY['courseId', 'lessonId', 'teachingFileId', 'learningDay', 'learningModuleId', 'contentDigest', 'pageCount']),
+    ('ContentProcessingJob', ARRAY['courseId', 'moduleId', 'lessonId', 'assessmentId', 'sourceHash', 'configSnapshot', 'status', 'retryCount', 'generationResult', 'sourceProgress']),
     ('Quiz', ARRAY['courseId', 'moduleId', 'lessonId', 'preparedLesson', 'sourceManifest', 'revision', 'versionGroupId', 'passPercent', 'maxAttempts', 'isPublished']),
     ('Question', ARRAY['quizId', 'questionType', 'difficulty', 'sourceReference']),
     ('QuizOption', ARRAY['questionId', 'correct']),
@@ -50,6 +53,8 @@ expected_indexes(name) AS (
          ('VideoProgress_pkey'),
          ('QuizAttempt_quizId_studentId_number_key'),
          ('ContentProcessingJob_status_nextRetryAt_lockedAt_idx'),
+         ('CourseResource_courseId_learningDay_idx'),
+         ('CourseResource_learningModuleId_idx'),
          ('Quiz_lessonId_isPublished_archivedAt_idx')
 ),
 indexes_checked AS (
@@ -64,6 +69,7 @@ expected_fk(table_name, column_name, target) AS (
   VALUES ('CourseModule', 'courseId', 'Course'),
          ('Lesson', 'moduleId', 'CourseModule'),
          ('TeachingFile', 'lessonId', 'Lesson'),
+         ('CourseResource', 'learningModuleId', 'CourseModule'),
          ('ContentProcessingJob', 'lessonId', 'Lesson'),
          ('ContentProcessingJob', 'assessmentId', 'Quiz'),
          ('Quiz', 'lessonId', 'Lesson'),

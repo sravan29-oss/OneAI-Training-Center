@@ -7,6 +7,7 @@ import { AccessDenied, Data, Empty, Feedback, Heading, Meter, PageNotFound, Pass
 import { blankQuestion, QuizFields } from './staff-content';
 import { VisualCourseBuilder } from './course-builder';
 import { AdminAssessmentQuickGenerator, AutoAssessmentSettingsPanel } from './assessments-admin';
+import { CourseMaterialGenerator } from './course-material-generator';
 import { FacultyDoubtsPage } from './tutor-panel';
 
 type Action = ReturnType<typeof useAction>;
@@ -69,8 +70,8 @@ export function Staff({ courses, user }: { courses: Course[]; user: User }) {
     <Route path="courses/:courseId/studio/:lessonId" element={<ManageCourses courses={courses} admin={admin} />} />
     <Route path="lessons" element={<StaffLessonsIndex courses={courses} />} />
     <Route path="assignments" element={<ManageAssignments lessons={lessons} />} />
-    <Route path="quizzes" element={<ManageQuizzes lessons={lessons} admin={admin} />} />
-    <Route path="assessments" element={<ManageQuizzes lessons={lessons} admin={admin} />} />
+    <Route path="quizzes" element={<ManageQuizzes courses={courses} lessons={lessons} admin={admin} />} />
+    <Route path="assessments" element={<ManageQuizzes courses={courses} lessons={lessons} admin={admin} />} />
     <Route path="doubts" element={<><Heading title="Student questions & doubts" description="Filter lesson questions by student, course, week, day, or status and respond directly." /><FacultyDoubtsPage courses={courses} user={user} /></>} />
     <Route path="attendance" element={<Attendance lessons={lessons} />} />
     <Route path="users" element={admin ? <UsersPage courses={courses} /> : <AccessDenied role={user.roleName} required="Admin" nextPath={nextPath} />} />
@@ -246,11 +247,15 @@ function Grade({ user, submission, max }: { user: User; submission: Submission; 
   const [error, setError] = useState('');
   return <Form title={user.name + ' · ' + (submission.marks === null ? 'Awaiting evaluation' : 'Evaluated')} action={action} path={'/staff/submissions/' + submission.id} method="PATCH" build={data => ({ marks: Number(data.get('marks')), feedback: text(data, 'feedback') })}><p>{submission.answer}</p>{submission.fileName && <button type="button" className="button secondary" onClick={() => void download('/staff/submissions/' + submission.id + '/file', submission.fileName!).catch(failure => setError(failure.message))}><Download size={16} /> {submission.fileName}</button>}<Status error={error} /><label>Marks (maximum {max})<input name="marks" type="number" min={0} max={max} required defaultValue={submission.marks ?? ''} /></label><label>Feedback<textarea name="feedback" rows={3} required defaultValue={submission.feedback ?? ''} /></label></Form>;
 }
-function ManageQuizzes({ lessons, admin }: { lessons: LessonSummary[]; admin: boolean }) {
+function ManageQuizzes({ courses, lessons, admin }: { courses: Course[]; lessons: LessonSummary[]; admin: boolean }) {
   const query = useData<StaffQuiz[]>('/staff/quizzes');
   return <>
     <Heading title="Assessment management" description="Automatic AI-generated assessments from uploaded content, plus optional manual quiz controls." />
-    <AdminAssessmentQuickGenerator lessons={lessons} admin={admin} />
+    <CourseMaterialGenerator courses={courses} admin={admin} />
+    {admin && <details className="card expandable spaced">
+      <summary>Existing lesson generation and assessment versions</summary>
+      <AdminAssessmentQuickGenerator lessons={lessons} admin={admin} />
+    </details>}
     <div className="spaced">
       <QuizEditor lessons={lessons} />
     </div>

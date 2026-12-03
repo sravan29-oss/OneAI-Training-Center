@@ -1,4 +1,6 @@
 import { Router } from 'express';
+import { Prisma } from '@prisma/client';
+import { dayMaterialSchema } from '../shared/day-learning.js';
 import multer from 'multer';
 import jwt from 'jsonwebtoken';
 import { z } from 'zod';
@@ -12,6 +14,7 @@ import { triggerAutoAssessmentForTextLesson, triggerAutoAssessmentForUploadedFil
 import { enqueueDayLearning, enqueueLessonAssessmentJob, ensureLessonAssessmentEnqueued } from './assessment-jobs.js';
 import { sha256Hex } from './content-extractor.js';
 import { dayLearningStaff } from './day-learning-staff.js';
+import { planCourseMaterialGeneration } from './course-material-generation.js';
 
 function logAssessmentTriggerError(context: string, err: unknown) {
   if (process.env.NODE_ENV === 'test') return null;
@@ -241,6 +244,8 @@ studio.post('/courses/:id/resources', staff, route(async (req, res) => {
   const input = z.object({
     lessonId: id.nullable().optional(),
     teachingFileId: id.nullable().optional(),
+    learningDay: numeric(1, 730).nullable().optional(),
+    learningModuleId: id.nullable().optional(),
     title: label,
     description: z.string().max(1500).default(''),
     language: z.enum(['English', 'Telugu', 'Both']).default('Both'),
@@ -256,6 +261,14 @@ studio.post('/courses/:id/resources', staff, route(async (req, res) => {
     const lesson = await db.lesson.findFirst({ where: { id: input.lessonId, module: { courseId } }, select: { id: true } });
     ensure(lesson, 400, 'Selected lesson does not belong to this course.');
   }
+  if (input.teachingFileId) {
+    const file = await db.teachingFile.findFirst({
+      where: { id: input.teachingFileId, lessonId: input.lessonId ?? undefined, lesson: { module: { courseId } } },
+      select: { id: true },
+    });
+    ensure(file, 400, 'Selected file does not belong to this course and lesson.');
+  }
+  if (input.learningModuleId) ensure(await db.courseModule.count({ where: { id: input.learningModuleId, courseId } }), 400, 'Selected module does not belong to this course.');
   const count = await db.courseResource.count({ where: { courseId } });
   const created = await db.courseResource.create({
     data: { ...input, courseId, position: count + 1 },
@@ -279,7 +292,8 @@ studio.post('/courses/:id/resources', staff, route(async (req, res) => {
       }).catch(err => logAssessmentTriggerError('course_resource_video', err));
     }
   }
-  res.status(201).json({ ...created, assessmentJob });
+  const { objectKey: _key, extractedText: _text, ...resource } = created;
+  res.status(201).json({ ...resource, assessmentJob });
 }));
 
 studio.post('/courses/:id/resources/upload', staff, upload.single('file'), route(async (req, res) => {
@@ -293,6 +307,8 @@ studio.post('/courses/:id/resources/upload', staff, upload.single('file'), route
     description: z.string().max(1500).optional(),
     language: z.enum(['English', 'Telugu', 'Both']).optional(),
     lessonId: id.optional(),
+    learningDay: z.coerce.number().int().min(1).max(730).optional(),
+    learningModuleId: id.optional(),
     published: z.enum(['true', 'false']).optional(),
     downloadable: z.enum(['true', 'false']).optional(),
   }).parse(req.body ?? {});
@@ -301,11 +317,13 @@ studio.post('/courses/:id/resources/upload', staff, upload.single('file'), route
     const lesson = await db.lesson.findFirst({ where: { id: fields.lessonId, module: { courseId } }, select: { id: true } });
     ensure(lesson, 400, 'Selected lesson does not belong to this course.');
   }
+  if (fields.learningModuleId) ensure(await db.courseModule.count({ where: { id: fields.learningModuleId, courseId } }), 400, 'Selected module does not belong to this course.');
 
   const meta = await inspectFile(req.file.originalname, req.file.buffer);
   const key = await storeFile(req.file.buffer, meta.mime);
   const count = await db.courseResource.count({ where: { courseId } });
   const kind = meta.mime.startsWith('image/') ? 'IMAGE' : meta.mime.startsWith('video/') ? 'VIDEO' : meta.mime.includes('presentation') ? 'SLIDES' : 'DOCUMENT';
+  const contentDigest = sha256Hex(req.file.buffer);
 
   try {
     const created = await db.$transaction(async tx => {
@@ -326,6 +344,7 @@ studio.post('/courses/:id/resources/upload', staff, upload.single('file'), route
             mime: meta.mime,
             bytes: meta.bytes,
             extracted: meta.extracted,
+            contentDigest,
             uploadedById: user.id,
           },
         });
@@ -336,6 +355,9 @@ studio.post('/courses/:id/resources/upload', staff, upload.single('file'), route
           courseId,
           lessonId: fields.lessonId || null,
           teachingFileId,
+          learningDay: fields.learningDay,
+          learningModuleId: fields.learningModuleId,
+          contentDigest,
           title: fields.title || meta.name,
           description: fields.description ?? '',
           language: fields.language ?? 'Both',
@@ -356,9 +378,12 @@ studio.post('/courses/:id/resources/upload', staff, upload.single('file'), route
         },
       });
     });
+    const planned = !created.lessonId ? await planCourseMaterialGeneration(user, courseId, {
+      scope: 'COURSE', output: 'BOTH', language: 'auto',
+    }, true).catch(err => logAssessmentTriggerError('course_material_upload', err)) : null;
     let targetLessonId = created.lessonId;
-    if (!targetLessonId && user.roleName === 'ADMIN') {
-      const courseLessons = await db.lesson.findMany({ where: { module: { courseId } }, select: { id: true }, take: 2 });
+    if (!targetLessonId && !planned?.length && user.roleName === 'ADMIN') {
+      const courseLessons = await db.lesson.findMany({ where: { module: { courseId }, dayLearningMaterial: { equals: Prisma.DbNull } }, select: { id: true }, take: 2 });
       if (courseLessons.length === 1) targetLessonId = courseLessons[0].id;
     }
     const assessmentJob = targetLessonId
@@ -372,7 +397,8 @@ studio.post('/courses/:id/resources/upload', staff, upload.single('file'), route
           actorRole: user.roleName,
         }).catch(err => logAssessmentTriggerError('course_resource_upload', err))
       : null;
-    res.status(201).json({ ...created, assessmentJob });
+    const { objectKey: _key, extractedText: _text, ...resource } = created;
+    res.status(201).json({ ...resource, assessmentJob, materialGeneration: planned ?? [] });
   } catch (error) {
     await removeFile(key).catch(() => {});
     throw error;
@@ -385,6 +411,7 @@ studio.post('/resources/:id/replace', staff, upload.single('file'), route(async 
   const existing = await db.courseResource.findFirst({ where: { id: id.parse(req.params.id), course: courseScope(user) } });
   ensure(existing, 404, 'Resource unavailable');
   const meta = await inspectFile(req.file.originalname, req.file.buffer);
+  const contentDigest = sha256Hex(req.file.buffer);
   const newKey = await storeFile(req.file.buffer, meta.mime);
   const oldKey = existing.objectKey;
   try {
@@ -392,7 +419,7 @@ studio.post('/resources/:id/replace', staff, upload.single('file'), route(async 
       const tf = await db.teachingFile.findUnique({ where: { id: existing.teachingFileId } });
       await db.teachingFile.update({
         where: { id: existing.teachingFileId },
-        data: { name: meta.name, mime: meta.mime, bytes: meta.bytes, extracted: meta.extracted, objectKey: newKey, uploadedById: user.id },
+        data: { name: meta.name, mime: meta.mime, bytes: meta.bytes, extracted: meta.extracted, objectKey: newKey, uploadedById: user.id, contentDigest, pageCount: null },
       });
       if (tf?.objectKey) await removeFile(tf.objectKey).catch(() => {});
     }
@@ -403,6 +430,8 @@ studio.post('/resources/:id/replace', staff, upload.single('file'), route(async 
         fileName: meta.name,
         mime: meta.mime,
         bytes: meta.bytes,
+        contentDigest,
+        pageCount: null,
         extractedText: existing.teachingFileId ? '' : meta.extracted,
       },
       include: {
@@ -422,7 +451,8 @@ studio.post('/resources/:id/replace', staff, upload.single('file'), route(async 
           actorRole: user.roleName,
         }).catch(err => logAssessmentTriggerError('course_resource_replace', err))
       : null;
-    res.json({ ...updated, assessmentJob });
+    const { objectKey: _key, extractedText: _text, ...resource } = updated;
+    res.json({ ...resource, assessmentJob });
   } catch (error) {
     await removeFile(newKey).catch(() => {});
     throw error;
@@ -475,9 +505,13 @@ studio.patch('/resources/:id', staff, route(async (req, res) => {
     published: z.boolean().optional(),
     downloadable: z.boolean().optional(),
     position: numeric(0, 500).optional(),
+    learningDay: numeric(1, 730).nullable().optional(),
+    learningModuleId: id.nullable().optional(),
     url: z.string().url().refine(v => v.startsWith('https://')).or(z.literal('')).optional(),
   }).parse(req.body);
-  res.json(await db.courseResource.update({ where: { id: existing.id }, data: input }));
+  if (input.learningModuleId) ensure(await db.courseModule.count({ where: { id: input.learningModuleId, courseId: existing.courseId } }), 400, 'Selected module does not belong to this course.');
+  const { objectKey: _key, extractedText: _text, ...resource } = await db.courseResource.update({ where: { id: existing.id }, data: input });
+  res.json(resource);
 }));
 
 studio.delete('/resources/:id', staff, route(async (req, res) => {
@@ -531,7 +565,14 @@ studio.post('/modules/:id/days', staff, route(async (req, res) => {
   const module = await db.courseModule.findFirst({ where: { id: id.parse(req.params.id), course: courseScope(actor(res)) },
     include: { course: { select: { dayLearningPolicy: true } } } });
   ensure(module, 404, 'Module unavailable');
-  ensure(!module.course.dayLearningPolicy, 409, 'Add days through the day-wise AI course setup.');
+  if (module.course.dayLearningPolicy) {
+    const configuredDays = await db.lesson.findMany({
+      where: { module: { courseId: module.courseId }, dayLearningMaterial: { not: Prisma.DbNull } },
+      select: { dayLearningMaterial: true },
+    });
+    ensure(configuredDays.every(lesson => dayMaterialSchema.safeParse(lesson.dayLearningMaterial).data?.generationKey),
+      409, 'Add days through the day-wise AI course setup.');
+  }
   const input = z.object({
     title: label,
     day: z.number().int().min(1).max(730),

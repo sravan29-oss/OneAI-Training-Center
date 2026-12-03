@@ -357,6 +357,7 @@ assessmentsRouter.post('/assessments/:id/publish', admin, route(async (req, res)
     });
     ensure(target, 404, 'Assessment unavailable');
     ensure(target.status === 'READY', 409, 'Only validated READY assessments can be published.');
+    ensure(target.generationSource !== 'AI_DAY' || target.preparedLesson, 409, 'Publish this assessment with its generated lesson from the course plan.');
     ensure(target._count.questions >= 2, 422, 'At least 2 validated questions are required before publishing.');
 
     // Archive active prior AI versions on the same lesson without altering their student attempts.

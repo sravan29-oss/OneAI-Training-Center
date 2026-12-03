@@ -343,7 +343,7 @@ export function ResourceFileList({ files, lessonId }: { files: PathStepFile[]; l
                   onClick={async () => {
                     try {
                       setError('');
-                      await downloadFromSignedLink('/studio/files/' + encodeURIComponent(file.fileId) + '/link', file.name || file.title);
+                      await downloadFromSignedLink(file.linkPath ?? '/studio/files/' + encodeURIComponent(file.fileId) + '/link', file.name || file.title);
                     } catch (e) {
                       setError((e as Error).message);
                     }
@@ -355,7 +355,7 @@ export function ResourceFileList({ files, lessonId }: { files: PathStepFile[]; l
             </div>
             {previewFile?.fileId === file.fileId && (
               <div className="resource-inline-preview">
-                <AuthorizedFilePreview file={file} lessonId={lessonId} />
+                <AuthorizedFilePreview file={file} lessonId={lessonId} linkPath={file.linkPath} />
               </div>
             )}
           </article>
@@ -432,7 +432,7 @@ export function VideoLecturePlayer({
 }) {
   const uploadedVideo = files.find(f => f.mime?.startsWith('video/'));
   const fileLink = useData<LinkInfo>(
-    '/studio/files/' + encodeURIComponent(uploadedVideo?.fileId ?? '') + '/link?download=0',
+    (uploadedVideo?.linkPath ?? '/studio/files/' + encodeURIComponent(uploadedVideo?.fileId ?? '') + '/link') + '?download=0',
     Boolean(uploadedVideo),
   );
   const parsed = url ? videoSource(url) : null;

@@ -11,11 +11,14 @@ import { audit, db, ensure, serializable } from './core.js';
 import { readStoredFile } from './teaching-storage.js';
 import { extractLessonTextDetails, extractMaterialByMime, extractYouTubeTranscript, sha256Hex, type ExtractedContent } from './content-extractor.js';
 import { sectionsSchema } from '../shared/studio.js';
-import { generateValidatedAssessment } from './assessment-ai.js';
-import { dayLearningPolicySchema, dayMaterialSchema } from '../shared/day-learning.js';
+import { generatePreparedDayLesson, generateValidatedAssessment } from './assessment-ai.js';
+import { dayLearningPolicySchema, dayMaterialSchema, materialGenerationOptions, type MaterialGenerationOptions } from '../shared/day-learning.js';
 import { daySourceHash, daySourceKind, daySourceSnapshot, daySourcesSchema, extractDaySources } from './day-learning-sources.js';
 
-export async function enqueueDayLearning(lessonId: string, triggeredById?: string | null, force = false) {
+export async function enqueueDayLearning(
+  lessonId: string, triggeredById?: string | null, force = false,
+  options?: MaterialGenerationOptions & { automatic?: boolean },
+) {
   const target = await db.lesson.findUnique({ where: { id: lessonId }, select: { dayLearningMaterial: true } });
   if (!target?.dayLearningMaterial) return undefined;
   const result = await serializable(async tx => {
@@ -26,19 +29,28 @@ export async function enqueueDayLearning(lessonId: string, triggeredById?: strin
     });
     if (!lesson?.dayLearningMaterial || !lesson.module.course.dayLearningPolicy) return undefined;
     const config = await getAutoAssessmentConfig(tx);
-    if (!config.enabled && !force) return { skipped: true, deduplicated: false, job: null };
+    if (!config.enabled && !force && (!options || options.automatic)) return { skipped: true, deduplicated: false, job: null };
     const policy = dayLearningPolicySchema.parse(lesson.module.course.dayLearningPolicy);
     const material = dayMaterialSchema.parse(lesson.dayLearningMaterial);
     const sources = await daySourceSnapshot(tx, lesson.id, material);
     const sourceHash = daySourceHash(lesson.title, policy, material, sources);
-    const latest = await tx.contentProcessingJob.findFirst({
-      where: { lessonId, sourceKind: daySourceKind },
+    const generation = materialGenerationOptions.parse(options ?? {});
+    const matching = await tx.contentProcessingJob.findMany({
+      where: { lessonId, sourceKind: daySourceKind, sourceHash },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
     });
-    const reusable = latest?.sourceHash === sourceHash && (latest.status !== 'READY' || latest.assessmentId);
-    if (!force && reusable) return { skipped: false, deduplicated: true, job: latest, existingAssessmentId: latest.assessmentId ?? undefined };
+    const latest = matching.find(job => {
+      const snapshot = job.configSnapshot as { generation?: unknown };
+      const old = materialGenerationOptions.parse(snapshot?.generation ?? {});
+      return old.output === generation.output && old.language === generation.language;
+    });
+    if (!force && latest && latest.status !== 'CANCELLED' &&
+      (latest.status !== 'READY' || latest.assessmentId || latest.generationResult)) {
+      return { skipped: false, deduplicated: true, job: latest, existingAssessmentId: latest.assessmentId ?? undefined };
+    }
     await tx.contentProcessingJob.updateMany({
-      where: { lessonId, sourceKind: daySourceKind, status: { in: ['PENDING', 'PROCESSING', 'EXTRACTING', 'GENERATING', 'VALIDATING'] } },
+      where: { lessonId, sourceKind: daySourceKind, status: { in: ['PENDING', 'PROCESSING', 'EXTRACTING', 'GENERATING', 'VALIDATING'] },
+        OR: [{ sourceHash: { not: sourceHash } }, ...(force && latest ? [{ id: latest.id }] : [])] },
       data: { status: 'CANCELLED', completedAt: new Date(), lockedAt: null, stageMessage: 'Superseded by updated day materials or settings.' },
     });
     if (!sources.length) return { skipped: true, deduplicated: false, job: null };
@@ -46,7 +58,8 @@ export async function enqueueDayLearning(lessonId: string, triggeredById?: strin
       courseId: lesson.module.courseId, moduleId: lesson.moduleId, lessonId,
       sourceKind: daySourceKind, sourceName: `Day ${lesson.day} · ${lesson.title}`, sourceHash,
       triggeredById, progress: 5, stageMessage: 'Day materials queued for lesson and assessment generation.',
-      configSnapshot: { dayPolicy: policy, material, sources, publishMode: config.publishMode },
+      configSnapshot: { dayPolicy: policy, material, sources, generation, publishMode: options || material.generationKey ? 'ADMIN_REVIEW' : config.publishMode },
+      sourceProgress: sources.map(source => ({ id: source.id, name: source.title, status: 'UPLOADED' })),
     } });
     return { skipped: false, deduplicated: false, job };
   });
@@ -458,11 +471,19 @@ export async function processJobById(
       dayPolicy?: unknown;
       material?: unknown;
       sources?: unknown;
+      generation?: unknown;
     };
     const dayPolicy = job.sourceKind === daySourceKind ? dayLearningPolicySchema.parse(snapshot.dayPolicy) : null;
     const daySources = dayPolicy ? daySourcesSchema.parse(snapshot.sources) : null;
-    const extracted = daySources ? await extractDaySources(db, daySources, job.lesson.title) : await resolveJobContent(job);
     const dayMaterial = dayPolicy ? dayMaterialSchema.parse(snapshot.material) : undefined;
+    const generation = materialGenerationOptions.parse(snapshot.generation ?? {});
+    const sourceProgress = daySources?.map(source => ({ id: source.id, name: source.title, status: 'UPLOADED', error: '' })) ?? [];
+    const extracted = daySources ? await extractDaySources(db, daySources, job.lesson.title, async (id, status, error) => {
+      const source = sourceProgress.find(item => item.id === id);
+      if (source) Object.assign(source, { status, error: error ?? '' });
+      const completed = sourceProgress.filter(item => item.status === 'EXTRACTED' || item.status === 'FAILED').length;
+      await updateJob({ sourceProgress, progress: 30 + Math.floor(25 * completed / sourceProgress.length) });
+    }) : await resolveJobContent(job);
     if (!extracted.ok) {
       const nextStatus = extracted.awaitingTranscript ? 'AWAITING_TRANSCRIPT' : 'FAILED';
       await updateJob({
@@ -492,6 +513,7 @@ export async function processJobById(
     const liveConfig = await getAutoAssessmentConfig();
     const policy = autoAssessmentPolicySchema.parse({
       ...liveConfig.policy, ...(snapshot.policy ?? {}),
+      ...(dayMaterial?.generationKey && { languageMode: generation.language }),
       ...(dayPolicy && {
         timeLimitMinutes: dayPolicy.timeLimitMinutes, maxAttempts: dayPolicy.maxAttempts, passPercent: dayPolicy.passPercent,
         requiredForCertification: true, mcqCount: dayPolicy.questionCount, trueFalseCount: 0, fillBlankCount: 0,
@@ -503,12 +525,18 @@ export async function processJobById(
     if (!(await updateJob({
         status: 'GENERATING',
         progress: 60,
-        stageMessage: `Analyzing ${extracted.wordCount} words and generating assessment…`,
+        stageMessage: `Analyzing ${extracted.wordCount} words and generating ${generation.output === 'LEARNING' ? 'learning content' : 'assessment'}…`,
         limitations: extracted.limitations,
         lockedAt: new Date(),
     })).count) return true;
 
-    const aiResult = await generateValidatedAssessment({
+    const siblingQuestions = dayMaterial?.generationKey && generation.output !== 'LEARNING'
+      ? await db.question.findMany({
+          where: { quiz: { courseId: job.courseId, lessonId: { not: job.lessonId }, generationSource: 'AI_DAY', archivedAt: null } },
+          select: { text: true }, orderBy: { createdAt: 'desc' }, take: 80,
+        })
+      : [];
+    const input = {
       courseTitle: job.course.title,
       courseLevel: job.course.level,
       moduleTitle: job.module.title,
@@ -517,10 +545,15 @@ export async function processJobById(
       extracted,
       policy,
       dayQuestionCount: dayPolicy?.questionCount,
+      assessmentOnly: generation.output === 'ASSESSMENT',
+      avoidQuestions: siblingQuestions.map(question => question.text),
       lessonGuidance: dayMaterial && { description: dayMaterial.description, objectives: dayMaterial.objectives, topics: dayMaterial.topics },
       retryDelayMs: options?.retryDelayMs,
       timeoutMs: options?.timeoutMs,
-    });
+    };
+    const aiResult = generation.output === 'LEARNING'
+      ? await generatePreparedDayLesson(input)
+      : await generateValidatedAssessment(input);
 
     if (!aiResult.ok) {
       if (aiResult.retryable && job.retryCount < job.maxRetries) {
@@ -548,7 +581,7 @@ export async function processJobById(
       return true;
     }
 
-    if (!(await updateJob({ status: 'VALIDATING', progress: 88, stageMessage: 'Validating questions and saving assessment…' })).count) return true;
+    if (!(await updateJob({ status: 'VALIDATING', progress: 88, stageMessage: 'Saving validated generation output…' })).count) return true;
 
     const generationSource = dayPolicy ? 'AI_DAY' : extracted.method === 'video-multimodal-gemini' || extracted.method === 'video-transcript-youtube'
       ? 'AI_VIDEO'
@@ -576,6 +609,18 @@ export async function processJobById(
           } });
           return;
         }
+      }
+
+      const completeJob = {
+        status: 'READY', progress: 100, errorMessage: null, lockedAt: null,
+        completedAt: new Date(), durationMs: Date.now() - jobStart,
+      };
+      if ('prepared' in aiResult) {
+        await tx.contentProcessingJob.update({ where: { id: job.id }, data: {
+          ...completeJob, generationResult: aiResult.prepared,
+          stageMessage: 'Learning content validated and ready for review.',
+        } });
+        return;
       }
 
       const existingAiAssessments = await tx.quiz.findMany({
@@ -616,7 +661,8 @@ export async function processJobById(
           sourceHash: job.sourceHash,
           sourceContentId: job.contentId,
           preparedLesson: aiResult.lesson && dayMaterial && { ...aiResult.lesson, material: {
-            ...dayMaterial,
+            description: dayMaterial.description, objectives: dayMaterial.objectives,
+            topics: dayMaterial.topics, minutes: dayMaterial.minutes,
             videos: dayMaterial.videos.map(({ url }) => ({ url })),
           } },
           sourceManifest: daySources?.map(source => source.kind === 'VIDEO'
@@ -673,17 +719,15 @@ export async function processJobById(
       }
 
       await tx.contentProcessingJob.update({ where: { id: job.id }, data: {
-        status: 'READY',
-        progress: 100,
+        ...completeJob,
+        generationResult: aiResult.lesson && {
+          lesson: aiResult.lesson, learningObjectives: aiResult.assessment.learningObjectives, keyConcepts: aiResult.assessment.keyConcepts,
+        },
         assessmentId: assessment.id,
         stageMessage: shouldAutoPublish
           ? `Assessment v${assessment.revision} ready and published.`
           : `Assessment v${assessment.revision} ready for admin review.`,
         limitations: [...extracted.limitations, ...aiResult.warnings],
-        errorMessage: null,
-        lockedAt: null,
-        completedAt: new Date(),
-        durationMs: Date.now() - jobStart,
       } });
     });
     return true;

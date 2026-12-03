@@ -885,7 +885,7 @@ function CourseBuilderCard({
           <CourseBuilderForm course={course} courses={courses} expanded={editOpen} onExpandedChange={setEditOpen} />
           <CourseResourcesPanel course={course} open={resourcesOpen} onToggle={setResourcesOpen} />
           {resourcesOpen && <LessonAutoAssessmentPanel courseId={course.id} admin={admin} />}
-          {!course.dayLearningPolicy && <details className="card expandable">
+          {(!course.dayLearningPolicy || course.modules.some(module => module.lessons.some(lesson => !lesson.dayLearning))) && <details className="card expandable">
             <summary>Add weekly module</summary>
             <form
               className="form"
@@ -906,7 +906,7 @@ function CourseBuilderCard({
         </>
       )}
 
-      {!course.dayLearningPolicy && course.modules.map((module, idx) => (
+      {course.modules.map((module, idx) => (!course.dayLearningPolicy || module.lessons.some(lesson => !lesson.dayLearning)) && (
         <ModuleCard
           key={module.id}
           course={course}
@@ -931,6 +931,8 @@ function CourseResourcesPanel({ course, open, onToggle }: { course: Course; open
   const [description, setDescription] = useState('');
   const [language, setLanguage] = useState<'English' | 'Telugu' | 'Both'>('Both');
   const [lessonId, setLessonId] = useState('');
+  const [learningDay, setLearningDay] = useState('');
+  const [learningModuleId, setLearningModuleId] = useState('');
   const [kind, setKind] = useState<'LINK' | 'VIDEO'>('VIDEO');
   const [url, setUrl] = useState('');
   const [published, setPublished] = useState(true);
@@ -954,14 +956,20 @@ function CourseResourcesPanel({ course, open, onToggle }: { course: Course; open
       if (description.trim()) fd.append('description', description.trim());
       fd.append('language', language);
       if (lessonId) fd.append('lessonId', lessonId);
+      if (!lessonId && learningDay) fd.append('learningDay', learningDay);
+      if (!lessonId && learningModuleId) fd.append('learningModuleId', learningModuleId);
       fd.append('published', String(published));
       fd.append('downloadable', String(downloadable));
-      const uploaded = await uploadWithProgress<{ assessmentJob?: { deduplicated?: boolean; job?: unknown } | null }>('/studio/courses/' + course.id + '/resources/upload', fd, setProgress);
+      const uploaded = await uploadWithProgress<{
+        assessmentJob?: { deduplicated?: boolean; job?: unknown } | null;
+        materialGeneration?: { jobId: string | null }[];
+      }>('/studio/courses/' + course.id + '/resources/upload', fd, setProgress);
       setSelectedFile(null);
       setTitle('');
       setDescription('');
       setMessage(
-        uploaded?.assessmentJob?.job && !uploaded.assessmentJob.deduplicated
+        uploaded?.materialGeneration?.some(item => item.jobId) ? 'Uploaded resource. Review generation in Assessments.'
+        : uploaded?.assessmentJob?.job && !uploaded.assessmentJob.deduplicated
           ? 'Uploaded resource and started automatic AI assessment generation.'
           : 'Uploaded resource.',
       );
@@ -982,6 +990,8 @@ function CourseResourcesPanel({ course, open, onToggle }: { course: Course; open
         description: description.trim(),
         language,
         lessonId: lessonId || null,
+        learningDay: !lessonId && learningDay ? Number(learningDay) : null,
+        learningModuleId: !lessonId && learningModuleId ? learningModuleId : null,
         kind,
         url: url.trim(),
         published,
@@ -1028,6 +1038,15 @@ function CourseResourcesPanel({ course, open, onToggle }: { course: Course; open
                 {allCourseLessons.map(l => <option key={l.id} value={l.id}>W{l.week} · Day {l.day} · {l.title}</option>)}
               </select>
             </label>
+            {!lessonId && <label>Course day (optional)
+              <input type="number" min={1} max={730} value={learningDay} onChange={event => setLearningDay(event.target.value)} />
+            </label>}
+            {!lessonId && course.modules.length > 0 && <label>Course module (optional)
+              <select value={learningModuleId} onChange={event => setLearningModuleId(event.target.value)}>
+                <option value="">No module assigned</option>
+                {course.modules.map(module => <option key={module.id} value={module.id}>{module.title}</option>)}
+              </select>
+            </label>}
             <label>
               Language
               <select value={language} onChange={e => setLanguage(e.target.value as 'English' | 'Telugu' | 'Both')}>
@@ -1098,7 +1117,7 @@ function CourseResourcesPanel({ course, open, onToggle }: { course: Course; open
                         {r.description && <p>{r.description}</p>}
                         <small>
                           {r.kind} · {r.language}
-                          {r.lesson ? ` · W${r.lesson.module.position} Day ${r.lesson.day} (${r.lesson.title})` : ' · Course-wide'}
+                          {r.lesson ? ` · W${r.lesson.module.position} Day ${r.lesson.day} (${r.lesson.title})` : r.learningDay ? ` · Day ${r.learningDay}` : ' · Course-wide'}
                           {resolvedBytes > 0 ? ` · ${(resolvedBytes / 1024).toFixed(1)} KB` : ''}
                           {r.url ? ` · ${r.url}` : ''}
                           {' · ' + (r.published ? 'Published' : 'Draft')}

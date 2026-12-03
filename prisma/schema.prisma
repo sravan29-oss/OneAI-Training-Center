@@ -143,6 +143,7 @@ model CourseModule {
   accessOverrides EnrollmentModuleOverride[]
   quizzes Quiz[]
   processingJobs ContentProcessingJob[]
+  learningMaterials CourseResource[]
   @@unique([courseId, position])
 }
 model Lesson {
@@ -407,6 +408,8 @@ model ContentProcessingJob {
   errorMessage String?
   limitations Json @default("[]")
   configSnapshot Json @default("{}")
+  generationResult Json?
+  sourceProgress Json @default("[]")
   retryCount Int @default(0)
   maxRetries Int @default(3)
   nextRetryAt DateTime?
@@ -525,6 +528,11 @@ model CourseResource {
   courseId String
   lessonId String?
   teachingFileId String?
+  learningDay Int?
+  learningModuleId String?
+  learningModule CourseModule? @relation(fields: [learningModuleId], references: [id], onDelete: SetNull)
+  contentDigest String?
+  pageCount Int?
   course Course @relation(fields: [courseId], references: [id], onDelete: Cascade)
   lesson Lesson? @relation(fields: [lessonId], references: [id], onDelete: Cascade)
   teachingFile TeachingFile? @relation(fields: [teachingFileId], references: [id], onDelete: SetNull)
@@ -545,6 +553,8 @@ model CourseResource {
   createdAt DateTime @default(now())
   updatedAt DateTime @default(now()) @updatedAt
   @@index([courseId, position])
+  @@index([courseId, learningDay])
+  @@index([learningModuleId])
   @@index([lessonId, position])
 }
 model CourseResourceCompletion {

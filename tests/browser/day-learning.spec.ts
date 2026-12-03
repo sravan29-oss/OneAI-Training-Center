@@ -190,3 +190,91 @@ test('live Gemini prepares a three-day course, and browser learning unlocks each
     await db.$disconnect();
   }
 });
+
+test('admin uploads course PDFs without lessons and publishes a generated plan from Assessments', async ({ page }) => {
+  test.skip(process.env.DAY_LEARNING_LIVE_BROWSER !== '1', 'Requires the configured Gemini API and an isolated test database.');
+  test.setTimeout(240_000);
+  const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });
+  const prefix = 'material-plan-ui-' + randomBytes(6).toString('hex');
+  const password = randomBytes(16).toString('hex');
+  const passwordHash = await bcrypt.hash(password, 10);
+  let courseId = '';
+  try {
+    const admin = await db.user.create({ data: {
+      name: 'Materials Admin', email: prefix + '-admin@example.invalid', passwordHash, roleName: 'ADMIN',
+    } });
+    const student = await db.user.create({ data: {
+      name: 'Materials Student', email: prefix + '-student@example.invalid', passwordHash, roleName: 'STUDENT', student: { create: {} },
+    } });
+    const course = await db.course.create({ data: {
+      title: 'PDF-only Materials Browser Course', slug: prefix, description: 'Synthetic documents for verifying the course upload flow.',
+      duration: 2, publicVisible: false, createdById: admin.id,
+      dayLearningPolicy: { questionCount: 2, passPercent: 100 }, enrollments: { create: { studentId: student.id } },
+    } });
+    courseId = course.id;
+    await login(page, 'admin', admin.email, password);
+    await page.goto('/app/courses/' + course.id);
+    await page.getByRole('button', { name: 'Upload PDF / Add Video' }).click();
+    async function upload(name: string, text: string) {
+      await page.getByLabel('Upload PDF, Image, Slide, Doc, or Video').setInputFiles({ name, mimeType: 'application/pdf', buffer: await pdf(text) });
+      await page.getByRole('button', { name: 'Upload file resource' }).click();
+      await expect(page.getByText(/Uploaded resource/)).toBeVisible({ timeout: 30000 });
+    }
+    await upload('length-units.pdf', 'Length is measured in meters or centimeters. One meter equals one hundred centimeters. Convert lengths to a common unit before comparing them. Measurements of the same object should be repeated and checked for consistency.');
+    await upload('air-temperature.pdf', 'A thermometer measures air temperature. Place the thermometer in shade to avoid direct heat from the Sun. Wait for the reading to stabilize. Record the time, temperature and unit together in an observation table.');
+    await page.goto('/app/assessments');
+    await page.getByRole('combobox', { name: 'Course', exact: true }).selectOption(courseId);
+    await page.getByRole('combobox', { name: 'Generation Source Type' }).selectOption('FILE');
+    await expect(page.getByRole('option', { name: /length-units\.pdf.*application\/pdf/ })).toHaveCount(1);
+    await expect(page.getByRole('option', { name: /air-temperature\.pdf.*application\/pdf/ })).toHaveCount(1);
+    await page.getByRole('combobox', { name: 'Generation Source Type' }).selectOption('COURSE');
+    await page.getByRole('button', { name: 'Generate Both', exact: true }).click();
+    await expect.poll(async () => {
+      const jobs = await db.contentProcessingJob.findMany({
+        where: { courseId, sourceKind: 'DAY_MATERIALS' }, select: { status: true, errorMessage: true }, orderBy: { createdAt: 'asc' },
+      });
+      if (jobs.some(job => job.status === 'FAILED')) throw new Error(jobs.map(job => job.errorMessage || job.status).join('\n'));
+      return jobs.map(job => job.status);
+    }, { timeout: 150000, intervals: [1000, 2000] }).toEqual(['READY', 'READY']);
+    await expect(page.getByRole('button', { name: 'Preview assessment' })).toHaveCount(2);
+    await page.getByRole('button', { name: 'Preview assessment' }).first().click();
+    await expect(page.getByRole('heading', { name: 'Generated lesson' })).toBeVisible();
+    await page.getByRole('button', { name: 'Close preview' }).click();
+    await page.getByRole('button', { name: 'Publish generated course plan' }).click();
+    await expect(page.getByText('Generated days and assessments published.')).toBeVisible();
+    const days = await db.lesson.findMany({ where: { module: { courseId } }, orderBy: { day: 'asc' } });
+    await page.getByRole('button', { name: 'Sign out' }).click();
+    await login(page, 'student', student.email, password);
+    await page.goto('/app/lessons/' + days[1].id);
+    await expect(page.getByText(/Complete Day 1.*first/)).toBeVisible();
+    await page.goto('/app/lessons/' + days[0].id);
+    await expect(page.getByText('1 of 1 required pages viewed')).toBeVisible({ timeout: 25000 });
+    await page.getByRole('button', { name: 'Finish Learning' }).click();
+    await expect(page.getByRole('button', { name: 'Start Assessment' })).toBeVisible();
+    const quiz = await db.quiz.findFirstOrThrow({
+      where: { lessonId: days[0].id, isPublished: true }, include: { questions: { orderBy: { position: 'asc' }, include: { options: true } } },
+    });
+    await page.getByRole('button', { name: 'Start Assessment' }).click();
+    for (const [index, question] of quiz.questions.entries()) {
+      if (index) await page.getByRole('button', { name: 'Next question' }).click();
+      await page.getByRole('radio', { name: question.options.find(option => option.correct)!.text, exact: true }).check();
+    }
+    await page.getByRole('button', { name: 'Submit quiz' }).click();
+    await page.getByRole('button', { name: 'Confirm & submit quiz' }).click();
+    await expect(page.getByRole('link', { name: 'Continue to Day 2' })).toBeVisible();
+  } finally {
+    const users = await db.user.findMany({ where: { email: { startsWith: prefix } }, select: { id: true } });
+    await db.auditLog.deleteMany({ where: { actorId: { in: users.map(user => user.id) } } });
+    const files = courseId ? await db.courseResource.findMany({ where: { courseId }, select: { objectKey: true } }) : [];
+    await db.user.deleteMany({ where: { email: { startsWith: prefix } } });
+    if (courseId) await db.course.deleteMany({ where: { id: courseId } });
+    if (!process.env.TEACHING_S3_BUCKET) {
+      for (const { objectKey } of files) {
+        if (objectKey && /^[a-zA-Z0-9._/-]+$/.test(objectKey) && !objectKey.includes('..')) {
+          await rm(resolve(process.env.TEACHING_FILE_DIR || '.private-materials', objectKey), { force: true });
+        }
+      }
+    }
+    await db.$disconnect();
+  }
+});

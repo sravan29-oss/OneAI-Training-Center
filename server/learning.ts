@@ -17,7 +17,7 @@ import { confirmLessonReading, recordReadingView, requireLegacyReading } from '.
 import { ensureLessonAssessmentEnqueued, ensureMissingAssessmentsForStudent, kickAssessmentWorker } from './assessment-jobs.js';
 import { countDayLearningAttempts, currentDayAssessmentHash, dayLearningState, requireDayLearningFinished } from './day-learning-access.js';
 import { daySourceKind } from './day-learning-sources.js';
-import { dayLearningPolicySchema } from '../shared/day-learning.js';
+import { dayLearningPolicySchema, dayMaterialSchema } from '../shared/day-learning.js';
 
 export const publicApi = Router();
 export const learning = Router();
@@ -61,11 +61,11 @@ publicApi.get('/health', route(async (_req, res) => {
     const [migration] = await db.$queryRaw<{ applied: boolean }[]>`
       SELECT EXISTS (
         SELECT 1 FROM "_prisma_migrations"
-        WHERE migration_name = '20261203000000_day_learning'
+        WHERE migration_name = '20261203010000_course_material_generation'
           AND finished_at IS NOT NULL AND rolled_back_at IS NULL
       ) AS applied
     `;
-    ensure(migration?.applied, 503, 'The day-wise learning migration is pending.');
+    ensure(migration?.applied, 503, 'The course-material generation migration is pending.');
     res.set('X-Release-Commit', commit);
   } else {
     await db.$queryRaw`SELECT 1`;
@@ -112,18 +112,24 @@ publicApi.get('/certificates/:id', route(async (req, res) => {
 learning.use(verifyLogin);
 learning.get('/courses', route(async (_req, res) => {
   const user = actor(res);
-  const courses = user.roleName === 'STUDENT'
-    ? await studentCourses(user.id)
-    : await db.course.findMany({
-        where: courseScope(user),
-        orderBy: { createdAt: 'asc' },
-        include: {
-          createdBy: { select: { id: true, name: true, email: true } },
-          _count: { select: { enrollments: true } },
-          modules: { orderBy: moduleOrder, include: { lessons: { orderBy: lessonOrder, select: lessonSummary } } },
-        },
-      });
-  res.json(courses);
+  if (user.roleName === 'STUDENT') {
+    res.json(await studentCourses(user.id));
+    return;
+  }
+  const courses = await db.course.findMany({
+    where: courseScope(user),
+    orderBy: { createdAt: 'asc' },
+    include: {
+      createdBy: { select: { id: true, name: true, email: true } },
+      _count: { select: { enrollments: true } },
+      modules: { orderBy: moduleOrder, include: { lessons: { orderBy: lessonOrder, select: { ...lessonSummary, dayLearningMaterial: true } } } },
+    },
+  });
+  res.json(courses.map(course => ({
+    ...course, modules: course.modules.map(module => ({
+      ...module, lessons: module.lessons.map(({ dayLearningMaterial, ...lesson }) => ({ ...lesson, dayLearning: Boolean(dayLearningMaterial) })),
+    })),
+  })));
 }));
 
 learning.get('/enrollment-status', roles('STUDENT'), route(async (_req, res) => {
@@ -348,7 +354,7 @@ learning.get('/lessons/:id/day-learning', roles('STUDENT'), route(async (req, re
   const lesson = await accessibleLesson(user, req.params.id);
   ensure(lesson.dayLearningMaterial, 404, 'Day lesson unavailable.');
   const ownActiveAttempt = { studentId: user.id, submittedAt: null, deadline: { gt: new Date() } };
-  const [state, quiz, latestJob, files, complete, currentHash] = await Promise.all([
+  const [state, quiz, latestJob, complete, currentHash] = await Promise.all([
     dayLearningState(user.id, lesson.id),
     db.quiz.findFirst({
       where: { lessonId: lesson.id, generationSource: 'AI_DAY', status: 'READY', OR: [
@@ -366,26 +372,15 @@ learning.get('/lessons/:id/day-learning', roles('STUDENT'), route(async (req, re
       where: { lessonId: lesson.id, sourceKind: daySourceKind }, orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
       select: { status: true, progress: true },
     }),
-    db.teachingFile.findMany({
-      where: { lessonId: lesson.id, published: true }, orderBy: [{ position: 'asc' }, { id: 'asc' }],
-      select: { id: true, title: true, name: true, mime: true, description: true, downloadable: true, bytes: true, contentDigest: true },
-    }),
     db.lessonProgress.findUnique({ where: { studentId_lessonId: { studentId: user.id, lessonId: lesson.id } } }),
     currentDayAssessmentHash(lesson.id),
   ]);
-  const { record, videos, pdfs, materialsReady } = state;
+  const { record, videos, pdfs, materialsReady, files } = state;
   const used = quiz && record?.finishedAt ? await countDayLearningAttempts(user.id, lesson.id, record.attemptsResetAt) : 0;
   const { preparedLesson, learningObjectives, keyConcepts, sourceHash, ...activeQuiz } = quiz ?? {};
   const hasActiveAttempt = quiz?.attempts.some(attempt => !attempt.submittedAt && attempt.deadline > new Date());
-  const seen = new Set<string>();
-  const visibleFiles = files.flatMap(({ contentDigest, ...file }) => {
-    const key = contentDigest ?? file.id;
-    if (seen.has(key)) return [];
-    seen.add(key);
-    return [file];
-  });
   res.json({
-    preparedLesson, learningObjectives, keyConcepts, materialsReady, videos, pdfs, files: visibleFiles, latestJob,
+    preparedLesson, learningObjectives, keyConcepts, materialsReady, videos, pdfs, files, latestJob,
     finishedAt: record?.finishedAt ?? null, completedAt: complete?.completedAt ?? null,
     quiz: quiz && record?.finishedAt && (sourceHash === currentHash || hasActiveAttempt) ? {
       ...summarizeQuiz({ ...activeQuiz, revision: quiz.revision }),
@@ -575,7 +570,7 @@ const listStudentQuizzes = route(async (_req, res) => {
   res.json(items.filter(item => access.has(item.lesson.id) && (!item.lesson.dayLearningMaterial ||
     (item.generationSource === 'AI_DAY' && item.lesson.dayLearningRecords.some(record => record.finishedAt)))).map(item => {
     const { module, dayLearningMaterial: _material, dayLearningRecords: _records, ...lesson } = item.lesson;
-    const state = reading.has(module.courseId)
+    const state = reading.has(module.courseId) && !dayMaterialSchema.safeParse(item.lesson.dayLearningMaterial).data?.generationKey
       ? { locked: true, condition: readingRequiredMessage, unlockAt: null, overridden: false }
       : access.get(lesson.id);
     const { archivedAt, isPublished, ...summary } = summarizeQuiz(item);
@@ -658,19 +653,22 @@ const getStudentQuizDetail = route(async (req, res) => {
       ...quizFields,
       sourceHash: true,
       lessonId: true,
-      lesson: { select: { ...publicLesson, moduleId: true, module: { select: { courseId: true, title: true, position: true } } } },
+      lesson: { select: { ...publicLesson, dayLearningMaterial: true, moduleId: true, module: { select: { courseId: true, title: true, position: true } } } },
       attempts: { where: { studentId: user.id }, orderBy: { number: 'desc' } },
       questions: { select: { difficulty: true, questionType: true, revision: true } },
     },
   });
   ensure(target, 404, 'Quiz unavailable');
-  await requireCourseReading(user.id, target.lesson.module.courseId, db);
+  if (!dayMaterialSchema.safeParse(target.lesson.dayLearningMaterial).data?.generationKey) {
+    await requireCourseReading(user.id, target.lesson.module.courseId, db);
+  }
   await requireLessonRelease(user.id, target.lesson.module.courseId, target.lesson.moduleId, target.lessonId, db);
   const day = await requireDayLearningFinished(user.id, target.lessonId);
   ensure(!day || target.generationSource === 'AI_DAY', 404, 'Day assessment unavailable.');
   ensure(!day || target.sourceHash === await currentDayAssessmentHash(target.lessonId), 423, 'The assessment is being updated.');
-  const { sourceHash: _sourceHash, ...safeTarget } = target;
-  const summary = summarizeQuiz(safeTarget);
+  const { sourceHash: _sourceHash, lesson, ...safeTarget } = target;
+  const { dayLearningMaterial: _material, ...safeLesson } = lesson;
+  const summary = summarizeQuiz({ ...safeTarget, lesson: safeLesson });
   res.json(summary);
 });
 learning.get('/quizzes/:id', roles('STUDENT'), getStudentQuizDetail);
@@ -691,11 +689,13 @@ const startStudentQuiz = route(async (req, res) => {
         ],
       },
       select: { ...quizFields, isPublished: true, archivedAt: true, sourceHash: true, lessonId: true,
-        lesson: { select: { moduleId: true, module: { select: { courseId: true } } } } },
+        lesson: { select: { moduleId: true, dayLearningMaterial: true, module: { select: { courseId: true } } } } },
     });
     ensure(target, 404, 'Quiz unavailable');
     const { lesson, isPublished, archivedAt, sourceHash, ...quiz } = target;
-    await requireCourseReading(user.id, lesson.module.courseId, tx);
+    if (!dayMaterialSchema.safeParse(lesson.dayLearningMaterial).data?.generationKey) {
+      await requireCourseReading(user.id, lesson.module.courseId, tx);
+    }
     await requireLessonRelease(user.id, lesson.module.courseId, lesson.moduleId, target.lessonId, tx);
     const day = await requireDayLearningFinished(user.id, target.lessonId, tx);
     ensure(!day || target.generationSource === 'AI_DAY', 404, 'Day assessment unavailable.');
@@ -777,7 +777,9 @@ learning.post('/quiz-attempts/:id/submit', roles('STUDENT'), route(async (req, r
     const attempt = await tx.quizAttempt.findFirst({ where: { id: req.params.id, studentId: user.id, quiz: { lesson: { module: { course: courseScope(user) } } } }, include: { quiz: true } });
     ensure(attempt, 404, 'Attempt unavailable');
     const lesson = await tx.lesson.findUniqueOrThrow({ where: { id: attempt.quiz.lessonId }, include: { module: true } });
-    await requireCourseReading(user.id, lesson.module.courseId, tx);
+    if (!dayMaterialSchema.safeParse(lesson.dayLearningMaterial).data?.generationKey) {
+      await requireCourseReading(user.id, lesson.module.courseId, tx);
+    }
     await requireLessonRelease(user.id, lesson.module.courseId, lesson.moduleId, lesson.id, tx);
     const day = await requireDayLearningFinished(user.id, lesson.id, tx);
     ensure(!day || attempt.quiz.generationSource === 'AI_DAY', 404, 'Day assessment unavailable.');

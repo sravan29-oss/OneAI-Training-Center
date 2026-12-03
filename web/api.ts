@@ -60,6 +60,7 @@ export type AvailableCourse = {
 };
 export type Module = { id: string; title: string; position: number; lessons: LessonSummary[]; access?: AccessState };
 export type LessonSummary = {
+  dayLearning?: boolean;
   id: string;
   title: string;
   day: number;
@@ -87,6 +88,7 @@ export type TeachingFileMeta = {
   updatedAt?: string;
 };
 export type PathStepFile = Resource & {
+  linkPath?: string;
   mime?: string;
   bytes?: number;
   name?: string;
@@ -117,7 +119,6 @@ export type LessonPathState = {
   steps: PathStep[];
 };
 export type Lesson = Omit<LessonSummary, 'progress'> & {
-  dayLearning?: boolean;
   content: LessonContent;
   sections?: PathStep[];
   path?: LessonPathState | null;
@@ -346,6 +347,7 @@ export type FacultyDoubtItem = {
   replies: FacultyDoubtReplyItem[];
 };
 export type CourseResourceItem = {
+  learningDay?: number | null;
   completedAt?: string | null;
   id: string;
   courseId: string;

@@ -32,7 +32,9 @@ export function DayLearningSetupPanel({ course, admin }: { course: Course; admin
   const query = useData<Setup>(path, open, current => current.state.data?.days.some(day => working.has(day.processingJobs[0]?.status)) ? 2500 : false);
   return <details className="card expandable" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
     <summary>Day-wise AI course setup</summary>
-    {open && <Data query={query}>{setup => setup.existingLessons > 0 && !setup.dayLearningPolicy
+    {open && <Data query={query}>{setup => setup.days.some(day => day.dayLearningMaterial.generationKey)
+      ? <p>Review and publish uploaded material plans in Assessments.</p>
+      : setup.existingLessons > 0 && !setup.dayLearningPolicy
       ? <p>This course uses individually authored lessons. Day-wise AI setup is available for courses without existing lessons.</p>
       : <DaySetupForm key={course.id} path={path} setup={setup} admin={admin} />}</Data>}
   </details>;
