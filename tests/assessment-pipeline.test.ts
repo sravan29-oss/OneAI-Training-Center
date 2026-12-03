@@ -232,6 +232,7 @@ test('full AI auto-assessment pipeline: PDF upload, dedup, authz, preview/publis
   await req('/studio/lessons/' + lesson.id + '/assessments/generate', 403, { method: 'POST', token: studentToken });
   await req('/studio/lessons/' + lesson.id + '/assessments/generate', 403, { method: 'POST', token: facultyToken });
   await req('/staff/settings/auto-assessment', 403, { method: 'PUT', token: facultyToken, data: { publishMode: 'ADMIN_REVIEW' } });
+  await req('/staff/settings/auto-assessment', 200, { method: 'PUT', token: adminToken, data: { enabled: true, publishMode: 'AUTO_PUBLISH' } });
 
   // 2. Upload PDF (containing prompt-injection attempt + educational content) -> queues job & deduplicates duplicate upload
   const pdfBuffer = await buildPdf(
@@ -241,7 +242,10 @@ test('full AI auto-assessment pipeline: PDF upload, dedup, authz, preview/publis
   const pdfForm = new FormData();
   pdfForm.set('file', new Blob([Uint8Array.from(pdfBuffer)], { type: 'application/pdf' }), 'neural-notes.pdf');
   pdfForm.set('title', 'neural-notes.pdf');
-  const uploaded = await req('/studio/lessons/' + lesson.id + '/files', 201, { method: 'POST', token: adminToken, data: pdfForm });
+  // Faculty are authorized to upload teaching material to their assigned course.
+  // That upload must enqueue the same automatic generation pipeline as an
+  // administrator upload; previously it silently returned no assessment job.
+  const uploaded = await req('/studio/lessons/' + lesson.id + '/files', 201, { method: 'POST', token: facultyToken, data: pdfForm });
   assert.ok(uploaded.assessmentJob?.job?.id);
   assert.equal(uploaded.assessmentJob.deduplicated, false);
 

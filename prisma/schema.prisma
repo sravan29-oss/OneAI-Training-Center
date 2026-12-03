@@ -48,6 +48,7 @@ model User {
   triggeredJobs ContentProcessingJob[]
 }
 model Student {
+  dayLearningRecords DayLearningRecord[]
   lessonReadings LessonReading[]
   workspaces LearningWorkspace[]
   conversations TutorThread[]
@@ -84,6 +85,7 @@ model Course {
   prerequisiteCourse Course? @relation("CoursePdfPrerequisite", fields: [prerequisiteCourseId], references: [id], onDelete: Restrict)
   dependentCourses Course[] @relation("CoursePdfPrerequisite")
   strictDays Boolean @default(false)
+  dayLearningPolicy Json?
   category String @default("")
   thumbnail String @default("")
   thumbnailFileKey String?
@@ -144,6 +146,8 @@ model CourseModule {
   @@unique([courseId, position])
 }
 model Lesson {
+  dayLearningMaterial Json?
+  dayLearningRecords DayLearningRecord[]
   readings LessonReading[]
   visible Boolean @default(false)
   managed Boolean @default(false)
@@ -214,6 +218,16 @@ model LessonProgress {
   lesson Lesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
   completedAt DateTime @default(now())
   @@id([studentId, lessonId])
+}
+model DayLearningRecord {
+  studentId String
+  lessonId String
+  student Student @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  lesson Lesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  finishedAt DateTime?
+  attemptsResetAt DateTime?
+  @@id([studentId, lessonId])
+  @@index([lessonId])
 }
 model LessonReading {
   studentId String
@@ -290,6 +304,8 @@ model Quiz {
   archivedAt DateTime?
   sourceHash String @default("")
   sourceContentId String?
+  preparedLesson Json?
+  sourceManifest Json?
   language String @default("English")
   aiModel String @default("")
   generationNotes String @default("")
@@ -492,6 +508,8 @@ model TeachingFile {
   mime String
   bytes Int
   extracted String @default("")
+  contentDigest String?
+  pageCount Int?
   uploadedById String?
   uploadedBy User? @relation(fields: [uploadedById], references: [id], onDelete: SetNull)
   createdAt DateTime @default(now())

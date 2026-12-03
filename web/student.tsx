@@ -34,6 +34,7 @@ import { PdfResourceDeck, VideoLecturePlayer } from './studio-media';
 import { CourseResourceList } from './course-resources';
 import { CourseThumbnail } from './course-thumbnail';
 import { StudentAssessmentCard } from './student-assessment';
+import { DayLearningPage } from './day-learning';
 import { AiTutorPanel, AskFacultyLessonSection, FacultyDoubtsPage, type LessonContext } from './tutor-panel';
 
 type HistoryEntry = {
@@ -538,7 +539,9 @@ function UpcomingActivities() {
 export function LessonPage({ courses, user }: { courses: Course[]; user: User }) {
   const { id } = useParams();
   const query = useData<Lesson>('/learning/lessons/' + id);
-  return <Data query={query}>{lesson => <LessonView key={lesson.id} lesson={lesson} courses={courses} student={user.roleName === 'STUDENT'} />}</Data>;
+  return <Data query={query}>{lesson => lesson.dayLearning
+    ? <DayLearningPage key={lesson.id} lesson={lesson} courses={courses} />
+    : <LessonView key={lesson.id} lesson={lesson} courses={courses} student={user.roleName === 'STUDENT'} />}</Data>;
 }
 
 const tabs = ['Theory', 'Practice', 'Prompts', 'Assignments', 'Quiz', 'Resources'];

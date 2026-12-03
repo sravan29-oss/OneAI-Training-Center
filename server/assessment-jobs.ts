@@ -7,11 +7,52 @@ import {
   type AssessmentPublishMode,
   type AutoAssessmentPolicy,
 } from '../shared/assessment.js';
-import { audit, db, ensure } from './core.js';
+import { audit, db, ensure, serializable } from './core.js';
 import { readStoredFile } from './teaching-storage.js';
 import { extractLessonTextDetails, extractMaterialByMime, extractYouTubeTranscript, sha256Hex, type ExtractedContent } from './content-extractor.js';
 import { sectionsSchema } from '../shared/studio.js';
 import { generateValidatedAssessment } from './assessment-ai.js';
+import { dayLearningPolicySchema, dayMaterialSchema } from '../shared/day-learning.js';
+import { daySourceHash, daySourceKind, daySourceSnapshot, daySourcesSchema, extractDaySources } from './day-learning-sources.js';
+
+export async function enqueueDayLearning(lessonId: string, triggeredById?: string | null, force = false) {
+  const target = await db.lesson.findUnique({ where: { id: lessonId }, select: { dayLearningMaterial: true } });
+  if (!target?.dayLearningMaterial) return undefined;
+  const result = await serializable(async tx => {
+    await tx.$queryRaw`SELECT id FROM "Lesson" WHERE id = ${lessonId} FOR UPDATE`;
+    const lesson = await tx.lesson.findUnique({
+      where: { id: lessonId },
+      include: { module: { include: { course: { select: { dayLearningPolicy: true } } } } },
+    });
+    if (!lesson?.dayLearningMaterial || !lesson.module.course.dayLearningPolicy) return undefined;
+    const config = await getAutoAssessmentConfig(tx);
+    if (!config.enabled && !force) return { skipped: true, deduplicated: false, job: null };
+    const policy = dayLearningPolicySchema.parse(lesson.module.course.dayLearningPolicy);
+    const material = dayMaterialSchema.parse(lesson.dayLearningMaterial);
+    const sources = await daySourceSnapshot(tx, lesson.id, material);
+    const sourceHash = daySourceHash(lesson.title, policy, material, sources);
+    const latest = await tx.contentProcessingJob.findFirst({
+      where: { lessonId, sourceKind: daySourceKind },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    });
+    const reusable = latest?.sourceHash === sourceHash && (latest.status !== 'READY' || latest.assessmentId);
+    if (!force && reusable) return { skipped: false, deduplicated: true, job: latest, existingAssessmentId: latest.assessmentId ?? undefined };
+    await tx.contentProcessingJob.updateMany({
+      where: { lessonId, sourceKind: daySourceKind, status: { in: ['PENDING', 'PROCESSING', 'EXTRACTING', 'GENERATING', 'VALIDATING'] } },
+      data: { status: 'CANCELLED', completedAt: new Date(), lockedAt: null, stageMessage: 'Superseded by updated day materials or settings.' },
+    });
+    if (!sources.length) return { skipped: true, deduplicated: false, job: null };
+    const job = await tx.contentProcessingJob.create({ data: {
+      courseId: lesson.module.courseId, moduleId: lesson.moduleId, lessonId,
+      sourceKind: daySourceKind, sourceName: `Day ${lesson.day} · ${lesson.title}`, sourceHash,
+      triggeredById, progress: 5, stageMessage: 'Day materials queued for lesson and assessment generation.',
+      configSnapshot: { dayPolicy: policy, material, sources, publishMode: config.publishMode },
+    } });
+    return { skipped: false, deduplicated: false, job };
+  });
+  if (result?.job?.status === 'PENDING' && process.env.NODE_ENV !== 'test') kickAssessmentWorker();
+  return result;
+}
 
 export type AutoAssessmentConfig = {
   enabled: boolean;
@@ -100,6 +141,8 @@ export type EnqueueJobInput = {
 };
 
 export async function enqueueLessonAssessmentJob(input: EnqueueJobInput) {
+  const dayJob = await enqueueDayLearning(input.lessonId, input.triggeredById, input.forceRegenerate);
+  if (dayJob) return dayJob;
   const config = await getAutoAssessmentConfig();
   if (!input.bypassEnabledCheck && !config.enabled) {
     return { skipped: true as const, reason: 'Automatic assessment generation is disabled in settings.', job: null, deduplicated: false };
@@ -322,9 +365,10 @@ export async function recoverInterruptedJobs() {
   });
 
   for (const job of stuck) {
+    const where = { id: job.id, status: { in: ['PROCESSING', 'EXTRACTING', 'GENERATING', 'VALIDATING'] }, lockedAt: { lt: cutoff } };
     if (job.retryCount >= job.maxRetries) {
-      await db.contentProcessingJob.update({
-        where: { id: job.id },
+      await db.contentProcessingJob.updateMany({
+        where,
         data: {
           status: 'FAILED',
           progress: 100,
@@ -334,8 +378,8 @@ export async function recoverInterruptedJobs() {
         },
       });
     } else {
-      await db.contentProcessingJob.update({
-        where: { id: job.id },
+      await db.contentProcessingJob.updateMany({
+        where,
         data: {
           status: 'PENDING',
           lockedAt: null,
@@ -384,19 +428,44 @@ export async function processJobById(
     },
   });
   if (!job) return false;
+  const active = { id: job.id, startedAt: now, status: { in: ['PROCESSING', 'EXTRACTING', 'GENERATING', 'VALIDATING'] } };
+  const updateJob = async (data: Prisma.ContentProcessingJobUpdateManyMutationInput) => {
+    if (job.sourceKind !== daySourceKind || (data.status !== 'FAILED' && data.status !== 'AWAITING_TRANSCRIPT')) {
+      return db.contentProcessingJob.updateMany({ where: active, data });
+    }
+    return db.$transaction(async tx => {
+      const updated = await tx.contentProcessingJob.updateMany({ where: active, data });
+      if (updated.count) {
+        const recipients = await tx.user.findMany({
+          where: { active: true, OR: [{ roleName: 'ADMIN' }, { faculty: { courses: { some: { courseId: job.courseId } } } }] },
+          select: { id: true },
+        });
+        await tx.notification.createMany({ data: recipients.map(recipient => ({
+          userId: recipient.id, message: `Day ${job.lesson.day} of ${job.course.title} needs attention. Review its generation status in Courses and lessons.`,
+        })) });
+      }
+      return updated;
+    });
+  };
+  const heartbeat = setInterval(() => void updateJob({ lockedAt: new Date() }).catch(() => {}), 30_000);
 
   try {
-    await db.contentProcessingJob.update({
-      where: { id: job.id },
-      data: { status: 'EXTRACTING', progress: 30, stageMessage: 'Extracting readable content…', lockedAt: new Date() },
-    });
+    if (!(await updateJob({ status: 'EXTRACTING', progress: 30, stageMessage: 'Extracting readable content…' })).count) return true;
 
-    const extracted = await resolveJobContent(job);
+    const snapshot = (job.configSnapshot && typeof job.configSnapshot === 'object' ? job.configSnapshot : {}) as {
+      policy?: Partial<AutoAssessmentPolicy>;
+      publishMode?: AssessmentPublishMode;
+      dayPolicy?: unknown;
+      material?: unknown;
+      sources?: unknown;
+    };
+    const dayPolicy = job.sourceKind === daySourceKind ? dayLearningPolicySchema.parse(snapshot.dayPolicy) : null;
+    const daySources = dayPolicy ? daySourcesSchema.parse(snapshot.sources) : null;
+    const extracted = daySources ? await extractDaySources(db, daySources, job.lesson.title) : await resolveJobContent(job);
+    const dayMaterial = dayPolicy ? dayMaterialSchema.parse(snapshot.material) : undefined;
     if (!extracted.ok) {
       const nextStatus = extracted.awaitingTranscript ? 'AWAITING_TRANSCRIPT' : 'FAILED';
-      await db.contentProcessingJob.update({
-        where: { id: job.id },
-        data: {
+      await updateJob({
           status: nextStatus,
           progress: 100,
           stageMessage: extracted.awaitingTranscript
@@ -407,7 +476,6 @@ export async function processJobById(
           lockedAt: null,
           completedAt: new Date(),
           durationMs: Date.now() - jobStart,
-        },
       });
       if (process.env.NODE_ENV !== 'test') {
         console.error(JSON.stringify({
@@ -421,31 +489,24 @@ export async function processJobById(
       return true;
     }
 
-    // Re-check cancellation before AI call
-    const checkBeforeAi = await db.contentProcessingJob.findUnique({ where: { id: job.id }, select: { status: true } });
-    if (checkBeforeAi?.status === 'CANCELLED') {
-      await db.contentProcessingJob.update({ where: { id: job.id }, data: { lockedAt: null } });
-      return true;
-    }
-
     const liveConfig = await getAutoAssessmentConfig();
-    const snapshot = (job.configSnapshot && typeof job.configSnapshot === 'object' ? job.configSnapshot : {}) as {
-      policy?: Partial<AutoAssessmentPolicy>;
-      publishMode?: AssessmentPublishMode;
-    };
-    const policy = autoAssessmentPolicySchema.parse({ ...liveConfig.policy, ...(snapshot.policy ?? {}) });
+    const policy = autoAssessmentPolicySchema.parse({
+      ...liveConfig.policy, ...(snapshot.policy ?? {}),
+      ...(dayPolicy && {
+        timeLimitMinutes: dayPolicy.timeLimitMinutes, maxAttempts: dayPolicy.maxAttempts, passPercent: dayPolicy.passPercent,
+        requiredForCertification: true, mcqCount: dayPolicy.questionCount, trueFalseCount: 0, fillBlankCount: 0,
+        shortAnswerCount: 0, scenarioCount: 0, includeCodingWhenRelevant: false,
+      }),
+    });
     const publishMode: AssessmentPublishMode = snapshot.publishMode ?? liveConfig.publishMode;
 
-    await db.contentProcessingJob.update({
-      where: { id: job.id },
-      data: {
+    if (!(await updateJob({
         status: 'GENERATING',
         progress: 60,
         stageMessage: `Analyzing ${extracted.wordCount} words and generating assessment…`,
         limitations: extracted.limitations,
         lockedAt: new Date(),
-      },
-    });
+    })).count) return true;
 
     const aiResult = await generateValidatedAssessment({
       courseTitle: job.course.title,
@@ -455,6 +516,8 @@ export async function processJobById(
       lessonTitle: job.lesson.title,
       extracted,
       policy,
+      dayQuestionCount: dayPolicy?.questionCount,
+      lessonGuidance: dayMaterial && { description: dayMaterial.description, objectives: dayMaterial.objectives, topics: dayMaterial.topics },
       retryDelayMs: options?.retryDelayMs,
       timeoutMs: options?.timeoutMs,
     });
@@ -462,9 +525,7 @@ export async function processJobById(
     if (!aiResult.ok) {
       if (aiResult.retryable && job.retryCount < job.maxRetries) {
         const delayMs = options?.retryDelayMs ? options.retryDelayMs : Math.min(60_000, 5_000 * (2 ** job.retryCount));
-        await db.contentProcessingJob.update({
-          where: { id: job.id },
-          data: {
+        await updateJob({
             status: 'PENDING',
             retryCount: job.retryCount + 1,
             nextRetryAt: new Date(Date.now() + delayMs),
@@ -472,12 +533,9 @@ export async function processJobById(
             progress: 20,
             stageMessage: `Retrying generation (${job.retryCount + 1}/${job.maxRetries})…`,
             errorMessage: aiResult.errorMessage,
-          },
         });
       } else {
-        await db.contentProcessingJob.update({
-          where: { id: job.id },
-          data: {
+        await updateJob({
             status: 'FAILED',
             progress: 100,
             stageMessage: 'Assessment generation failed',
@@ -485,18 +543,14 @@ export async function processJobById(
             lockedAt: null,
             completedAt: new Date(),
             durationMs: Date.now() - jobStart,
-          },
         });
       }
       return true;
     }
 
-    await db.contentProcessingJob.update({
-      where: { id: job.id },
-      data: { status: 'VALIDATING', progress: 88, stageMessage: 'Validating questions and saving assessment…', lockedAt: new Date() },
-    });
+    if (!(await updateJob({ status: 'VALIDATING', progress: 88, stageMessage: 'Validating questions and saving assessment…' })).count) return true;
 
-    const generationSource = extracted.method === 'video-multimodal-gemini' || extracted.method === 'video-transcript-youtube'
+    const generationSource = dayPolicy ? 'AI_DAY' : extracted.method === 'video-multimodal-gemini' || extracted.method === 'video-transcript-youtube'
       ? 'AI_VIDEO'
       : extracted.method === 'image-ocr-gemini'
         ? 'AI_IMAGE'
@@ -505,9 +559,24 @@ export async function processJobById(
           : 'AI_FILE';
 
     const shouldAutoPublish = publishMode === 'AUTO_PUBLISH';
-    const createdAssessment = await db.$transaction(async tx => {
-      const freshJob = await tx.contentProcessingJob.findUniqueOrThrow({ where: { id: job.id }, select: { status: true } });
-      if (freshJob.status === 'CANCELLED') return null;
+    await db.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM "Lesson" WHERE id = ${job.lessonId} FOR UPDATE`;
+      const retained = await tx.contentProcessingJob.updateMany({ where: active, data: { lockedAt: new Date() } });
+      if (!retained.count) return;
+      if (dayPolicy) {
+        const current = await tx.lesson.findUniqueOrThrow({ where: { id: job.lessonId },
+          select: { title: true, dayLearningMaterial: true, module: { select: { course: { select: { dayLearningPolicy: true } } } } },
+        });
+        const currentPolicy = dayLearningPolicySchema.parse(current.module.course.dayLearningPolicy);
+        const currentMaterial = dayMaterialSchema.parse(current.dayLearningMaterial);
+        const sources = await daySourceSnapshot(tx, job.lessonId, currentMaterial);
+        if (daySourceHash(current.title, currentPolicy, currentMaterial, sources) !== job.sourceHash) {
+          await tx.contentProcessingJob.update({ where: { id: job.id }, data: {
+            status: 'CANCELLED', lockedAt: null, completedAt: new Date(), stageMessage: 'Materials changed while generation was running.',
+          } });
+          return;
+        }
+      }
 
       const existingAiAssessments = await tx.quiz.findMany({
         where: { lessonId: job.lessonId, generationSource: { not: 'MANUAL' } },
@@ -546,6 +615,13 @@ export async function processJobById(
           versionGroupId,
           sourceHash: job.sourceHash,
           sourceContentId: job.contentId,
+          preparedLesson: aiResult.lesson && dayMaterial && { ...aiResult.lesson, material: {
+            ...dayMaterial,
+            videos: dayMaterial.videos.map(({ url }) => ({ url })),
+          } },
+          sourceManifest: daySources?.map(source => source.kind === 'VIDEO'
+            ? { id: source.id, kind: source.kind, title: source.title, url: source.url }
+            : source),
           language: aiResult.assessment.language,
           aiModel: aiResult.provider,
           generationNotes: [
@@ -596,36 +672,24 @@ export async function processJobById(
         }
       }
 
-      return assessment;
-    });
-
-    if (!createdAssessment) {
-      await db.contentProcessingJob.update({ where: { id: job.id }, data: { lockedAt: null } });
-      return true;
-    }
-
-    await db.contentProcessingJob.update({
-      where: { id: job.id },
-      data: {
+      await tx.contentProcessingJob.update({ where: { id: job.id }, data: {
         status: 'READY',
         progress: 100,
-        assessmentId: createdAssessment.id,
+        assessmentId: assessment.id,
         stageMessage: shouldAutoPublish
-          ? `Assessment v${createdAssessment.revision} ready and published.`
-          : `Assessment v${createdAssessment.revision} ready for admin review.`,
+          ? `Assessment v${assessment.revision} ready and published.`
+          : `Assessment v${assessment.revision} ready for admin review.`,
         limitations: [...extracted.limitations, ...aiResult.warnings],
         errorMessage: null,
         lockedAt: null,
         completedAt: new Date(),
         durationMs: Date.now() - jobStart,
-      },
+      } });
     });
     return true;
   } catch (err) {
     const safeMsg = err instanceof Error ? err.message.slice(0, 500) : 'Unexpected processing failure';
-    await db.contentProcessingJob.update({
-      where: { id: job.id },
-      data: {
+    await updateJob({
         status: 'FAILED',
         progress: 100,
         stageMessage: 'Processing failed unexpectedly',
@@ -633,9 +697,10 @@ export async function processJobById(
         lockedAt: null,
         completedAt: new Date(),
         durationMs: Date.now() - jobStart,
-      },
     }).catch(() => {});
     return true;
+  } finally {
+    clearInterval(heartbeat);
   }
 }
 
@@ -662,6 +727,8 @@ export async function runPendingJobsOnce(options?: { limit?: number; retryDelayM
 }
 
 export async function ensureLessonAssessmentEnqueued(lessonId: string, actorId?: string | null) {
+  const dayJob = await enqueueDayLearning(lessonId, actorId);
+  if (dayJob) return { ...dayJob, enqueued: !dayJob.skipped };
   const config = await getAutoAssessmentConfig();
   if (!config.enabled) return { enqueued: false as const, reason: 'disabled' };
 

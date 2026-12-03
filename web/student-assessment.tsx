@@ -138,7 +138,7 @@ export function StudentAssessmentCard({
   }
 
   const submittedCount = quiz.attempts.filter(a => a.submittedAt).length;
-  const remainingAttempts = Math.max(0, quiz.maxAttempts - submittedCount);
+  const remainingAttempts = quiz.attemptsRemaining ?? Math.max(0, quiz.maxAttempts - submittedCount);
   const activeOngoing = quiz.attempts[0] && !quiz.attempts[0].submittedAt;
   const questionsList = active?.quiz.questions ?? [];
   const activeQuestion = questionsList[currentIdx] ?? questionsList[0];

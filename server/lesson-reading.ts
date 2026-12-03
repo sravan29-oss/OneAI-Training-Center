@@ -4,7 +4,7 @@ import { accessibleLesson } from './course-access.js';
 import { ensure, type Identity } from './core.js';
 import { finishLegacyReading, finishPath, pathState } from './studio-access.js';
 
-const fileFields = { id: true, title: true, name: true, mime: true } as const;
+const fileFields = { id: true, title: true, name: true, mime: true, pageCount: true } as const;
 function readingFiles(tx: Prisma.TransactionClient, lessonId: string, ids?: string[]) {
   return tx.teachingFile.findMany({
     where: { lessonId, published: true, ...(ids && { id: { in: ids } }) }, select: fileFields,
@@ -15,10 +15,11 @@ export async function recordReadingView(tx: Prisma.TransactionClient, user: Iden
   const lesson = await accessibleLesson(user, lessonId, tx);
   const [file] = await readingFiles(tx, lesson.id, [input.fileId]);
   ensure(file, 404, 'Lesson resource unavailable');
-  if (lesson.managed) {
+  if (lesson.managed && !lesson.dayLearningMaterial) {
     const { steps } = await pathState(user.id, lesson.id, tx);
     ensure(steps.some(step => !step.locked && isReadingSection(step.kind, true) && step.files.some(item => item.visible && item.fileId === file.id)), 423, 'This resource is locked');
   }
+  ensure(!file.pageCount || !input.page || input.page <= file.pageCount, 400, 'Page is outside this PDF.');
   const key = { studentId: user.id, lessonId: lesson.id, resourceKey: file.id };
   const existing = await tx.lessonReading.findUnique({ where: { studentId_lessonId_resourceKey: key } });
   const openedAt = existing?.openedAt ?? new Date();

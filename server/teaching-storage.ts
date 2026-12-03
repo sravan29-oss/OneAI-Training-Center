@@ -77,7 +77,7 @@ export async function extractPdfText(buffer: Buffer, first = 40) {
   }
 }
 
-export async function inspectFile(name: string, buffer: Buffer, allowedExts?: string[]) {
+export async function inspectFile(name: string, buffer: Buffer, allowedExts?: string[], extract = true) {
   const ext = extname(name).slice(1).toLowerCase();
   ensure(!allowedExts || allowedExts.includes(ext), 400, 'File format .' + (ext || 'unknown') + ' is not allowed here.');
   const magic = (hex: string) => buffer.subarray(0, hex.length / 2).equals(Buffer.from(hex, 'hex'));
@@ -119,16 +119,16 @@ export async function inspectFile(name: string, buffer: Buffer, allowedExts?: st
     ensure(response.ok && scanBody?.clean === true, 422, 'The file did not pass scanning.');
   }
 
-  if (ext === 'pdf') {
+  if (extract && ext === 'pdf') {
     try {
       extracted = await extractPdfText(buffer);
     } catch {
       ensure(false, 400, 'Upload a readable, unencrypted PDF.');
     }
-  } else if (ext === 'docx' && archive) {
+  } else if (extract && ext === 'docx' && archive) {
     const docXml = await archive.file('word/document.xml')?.async('string').catch(() => '');
     if (docXml) extracted = stripXmlText(docXml);
-  } else if (ext === 'pptx' && archive) {
+  } else if (extract && ext === 'pptx' && archive) {
     const slideNames = Object.keys(archive.files)
       .map(k => ({ k, match: k.match(/^ppt\/slides\/slide(\d+)\.xml$/i) }))
       .filter((item): item is { k: string; match: RegExpMatchArray } => item.match !== null)

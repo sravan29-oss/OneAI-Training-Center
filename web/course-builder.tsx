@@ -57,6 +57,7 @@ import { Data, Empty, Feedback, PageNotFound, Status, formValues } from './ui';
 import { videoSource } from '../shared/studio';
 import { CourseThumbnail, cropThumbnailImage } from './course-thumbnail';
 import { LessonAutoAssessmentPanel } from './assessments-admin';
+import { DayLearningSetupPanel } from './day-learning-admin';
 
 type StaffQuiz = {
   id: string;
@@ -877,12 +878,14 @@ function CourseBuilderCard({
       <Status error={error} />
       <Feedback action={action} />
 
+      {!course.archived && <DayLearningSetupPanel course={course} admin={admin} />}
+
       {admin && (
         <>
           <CourseBuilderForm course={course} courses={courses} expanded={editOpen} onExpandedChange={setEditOpen} />
           <CourseResourcesPanel course={course} open={resourcesOpen} onToggle={setResourcesOpen} />
           {resourcesOpen && <LessonAutoAssessmentPanel courseId={course.id} admin={admin} />}
-          <details className="card expandable">
+          {!course.dayLearningPolicy && <details className="card expandable">
             <summary>Add weekly module</summary>
             <form
               className="form"
@@ -899,11 +902,11 @@ function CourseBuilderCard({
               <label>Week number<input type="number" name="position" required min={1} max={200} defaultValue={course.modules.length + 1} /></label>
               <button className="button primary" disabled={action.pending}>Add module</button>
             </form>
-          </details>
+          </details>}
         </>
       )}
 
-      {course.modules.map((module, idx) => (
+      {!course.dayLearningPolicy && course.modules.map((module, idx) => (
         <ModuleCard
           key={module.id}
           course={course}

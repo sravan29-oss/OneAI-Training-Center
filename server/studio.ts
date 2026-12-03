@@ -9,8 +9,9 @@ import { finishPath, pathState } from './studio-access.js';
 import { inspectFile, localObject, readStoredFile, removeFile, signedObject, storageConfiguredMode, storeFile } from './teaching-storage.js';
 import { syncNormalizedSections } from './studio-sync.js';
 import { triggerAutoAssessmentForTextLesson, triggerAutoAssessmentForUploadedFile } from './assessments.js';
-import { enqueueLessonAssessmentJob, ensureLessonAssessmentEnqueued } from './assessment-jobs.js';
+import { enqueueDayLearning, enqueueLessonAssessmentJob, ensureLessonAssessmentEnqueued } from './assessment-jobs.js';
 import { sha256Hex } from './content-extractor.js';
+import { dayLearningStaff } from './day-learning-staff.js';
 
 function logAssessmentTriggerError(context: string, err: unknown) {
   if (process.env.NODE_ENV === 'test') return null;
@@ -163,6 +164,7 @@ studio.get('/resources/view/:token', route(async (req, res) => {
 }));
 
 studio.use(verifyLogin);
+studio.use(dayLearningStaff);
 
 studio.get('/courses/:id/thumbnail/preview', route(async (req, res) => {
   const user = actor(res);
@@ -526,8 +528,10 @@ studio.post('/modules/:id/lessons/reorder', staff, route(async (req, res) => {
 }));
 
 studio.post('/modules/:id/days', staff, route(async (req, res) => {
-  const module = await db.courseModule.findFirst({ where: { id: id.parse(req.params.id), course: courseScope(actor(res)) } });
+  const module = await db.courseModule.findFirst({ where: { id: id.parse(req.params.id), course: courseScope(actor(res)) },
+    include: { course: { select: { dayLearningPolicy: true } } } });
   ensure(module, 404, 'Module unavailable');
+  ensure(!module.course.dayLearningPolicy, 409, 'Add days through the day-wise AI course setup.');
   const input = z.object({
     title: label,
     day: z.number().int().min(1).max(730),
@@ -601,6 +605,7 @@ studio.put('/enrollments/:id/lessons/:lessonId/access', staff, route(async (req,
     ensure(enrollment, 404, 'Enrollment unavailable');
     const lesson = await tx.lesson.findFirst({ where: { id: id.parse(req.params.lessonId), module: { courseId: enrollment.courseId } } });
     ensure(lesson, 404, 'Lesson unavailable');
+    ensure(!lesson.dayLearningMaterial || !unlocked || reason.trim().length >= 5, 400, 'Provide a reason for unlocking this day.');
     const key = { enrollmentId: enrollment.id, lessonId: lesson.id };
     if (unlocked) {
       await tx.enrollmentLessonOverride.upsert({
@@ -611,7 +616,7 @@ studio.put('/enrollments/:id/lessons/:lessonId/access', staff, route(async (req,
     } else {
       await tx.enrollmentLessonOverride.deleteMany({ where: key });
     }
-    await audit(tx, user, unlocked ? 'enrollment.lesson_unlock' : 'enrollment.lesson_restore', enrollment.id + '/' + lesson.id);
+    await audit(tx, user, unlocked ? 'enrollment.lesson_unlock' : 'enrollment.lesson_restore', enrollment.id + '/' + lesson.id + (reason ? ': ' + reason : ''));
   });
   res.status(204).end();
 }));
@@ -777,6 +782,7 @@ studio.post('/publication', staff, route(async (req, res) => {
         },
       });
       ensure(lesson, 404, 'Lesson unavailable');
+      ensure(!lesson.dayLearningMaterial, 409, 'Publish this day through the day-wise AI course setup.');
 
       let sections = sectionsSchema.parse(lesson.draft);
       if (!sections.length && lesson.content && typeof lesson.content === 'object' && !Array.isArray(lesson.content)) {
@@ -835,15 +841,29 @@ studio.post('/lessons/:id/files', staff, (req, res, next) => {
     language: z.enum(['English', 'Telugu', 'Both']).optional(),
     published: z.enum(['true', 'false']).optional(),
     downloadable: z.enum(['true', 'false']).optional(),
+    deferGeneration: z.enum(['true', 'false']).optional(),
   }).parse(req.body ?? {});
 
-  const metadata = await inspectFile(req.file.originalname, req.file.buffer);
+  const lesson = await accessibleLesson(actor(res), req.params.id);
+  const dayFile = Boolean(lesson.dayLearningMaterial);
+  const metadata = await inspectFile(req.file.originalname, req.file.buffer, undefined, !dayFile);
+  const contentDigest = sha256Hex(req.file.buffer);
   const key = await storeFile(req.file.buffer, metadata.mime);
   const count = await db.teachingFile.count({ where: { lessonId: req.params.id } });
   try {
-    const created = await db.teachingFile.create({
-      data: {
+    const created = await serializable(async tx => {
+      if (dayFile) {
+        await tx.$queryRaw`SELECT id FROM "Lesson" WHERE id = ${lesson.id} FOR UPDATE`;
+        const existing = await tx.teachingFile.findFirst({
+          where: { lessonId: lesson.id, contentDigest, published: fields.published !== 'false' }, select: fileMeta,
+        });
+        if (existing) {
+          return { file: existing, duplicate: true };
+        }
+      }
+      const file = await tx.teachingFile.create({ data: {
         ...metadata,
+        contentDigest,
         objectKey: key,
         lessonId: req.params.id,
         title: fields.title || metadata.name,
@@ -853,20 +873,21 @@ studio.post('/lessons/:id/files', staff, (req, res, next) => {
         downloadable: fields.downloadable !== 'false',
         position: count + 1,
         uploadedById: actor(res).id,
-      },
-      select: fileMeta,
+      }, select: fileMeta });
+      return { file, duplicate: false };
     });
+    if (created.duplicate) await removeFile(key).catch(() => {});
     const user = actor(res);
-    const assessmentJob = await triggerAutoAssessmentForUploadedFile({
+    const assessmentJob = dayFile && fields.deferGeneration === 'true' ? null : await triggerAutoAssessmentForUploadedFile({
       lessonId: req.params.id,
-      contentId: created.id,
+      contentId: created.file.id,
       sourceKind: 'FILE',
-      sourceName: created.title || metadata.name,
+      sourceName: created.file.title || metadata.name,
       fileBuffer: req.file.buffer,
       actorId: user.id,
       actorRole: user.roleName,
     }).catch(err => logAssessmentTriggerError('lesson_file_upload', err));
-    res.status(201).json({ ...created, assessmentJob });
+    res.status(created.duplicate ? 200 : 201).json({ ...created.file, assessmentJob });
   } catch (error) {
     await removeFile(key);
     throw error;
@@ -915,6 +936,9 @@ studio.patch('/files/:id', staff, route(async (req, res) => {
     });
     return record;
   });
+  if (input.published !== undefined || input.title !== undefined) {
+    await enqueueDayLearning(file.lessonId, actor(res).id).catch(err => logAssessmentTriggerError('day_file_update', err));
+  }
   res.json(updated);
 }));
 
@@ -923,13 +947,23 @@ studio.post('/files/:id/replace', staff, (req, res, next) => {
 }, upload.single('file'), route(async (req, res) => {
   ensure(req.file, 400, 'Select a replacement file.');
   const existing = await allowedFile(actor(res), id.parse(req.params.id), false);
-  const metadata = await inspectFile(req.file.originalname, req.file.buffer);
+  const lesson = await accessibleLesson(actor(res), existing.lessonId);
+  const metadata = await inspectFile(req.file.originalname, req.file.buffer, undefined, !lesson.dayLearningMaterial);
+  const contentDigest = sha256Hex(req.file.buffer);
+  if (lesson.dayLearningMaterial && existing.contentDigest === contentDigest) {
+    const file = await db.teachingFile.findUniqueOrThrow({ where: { id: existing.id }, select: fileMeta });
+    const assessmentJob = await enqueueDayLearning(lesson.id, actor(res).id);
+    res.json({ ...file, assessmentJob });
+    return;
+  }
   const newKey = await storeFile(req.file.buffer, metadata.mime);
   try {
     const updated = await db.teachingFile.update({
       where: { id: existing.id },
       data: {
         ...metadata,
+        contentDigest,
+        pageCount: null,
         objectKey: newKey,
         title: existing.title || metadata.name,
         uploadedById: actor(res).id,
@@ -984,6 +1018,7 @@ studio.delete('/files/:id', staff, route(async (req, res) => {
     }
     await tx.teachingFile.delete({ where: { id: file.id } });
   });
+  await enqueueDayLearning(file.lessonId, actor(res).id).catch(err => logAssessmentTriggerError('day_file_delete', err));
   await removeFile(file.objectKey);
   res.status(204).end();
 }));

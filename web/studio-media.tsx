@@ -69,11 +69,13 @@ export function PdfViewer({
   linkPath,
   onClose,
   lessonId,
+  onReadingView,
 }: {
   file: { fileId: string; title: string; description?: string; download: boolean; name?: string };
   linkPath?: string;
   onClose?: () => void;
   lessonId?: string;
+  onReadingView?: () => void;
 }) {
   const baseLink = linkPath ?? ('/studio/files/' + encodeURIComponent(file.fileId) + '/link');
   const linkQuery = useData<LinkInfo>(baseLink + '?download=0', true);
@@ -106,7 +108,7 @@ export function PdfViewer({
       if (visible) timeViewed.current += now - start;
       start = now;
       visible = !document.hidden;
-      if (reportedPage.current) saveReadingView(lessonId!, file.fileId, reportedPage.current, Math.floor(timeViewed.current / 1000));
+      if (lessonId && reportedPage.current) void saveReadingView(lessonId, file.fileId, reportedPage.current, Math.floor(timeViewed.current / 1000)).catch(() => {});
     }
     const interval = window.setInterval(update, 15000);
     document.addEventListener('visibilitychange', update);
@@ -176,7 +178,7 @@ export function PdfViewer({
       return renderTask.promise.then(() => {
         if (lessonId && !cancelled && reportedPage.current !== pageNum) {
           reportedPage.current = pageNum;
-          saveReadingView(lessonId, file.fileId, pageNum);
+          void saveReadingView(lessonId, file.fileId, pageNum).then(onReadingView).catch(() => {});
         }
       });
     }).catch(() => {});
@@ -184,7 +186,7 @@ export function PdfViewer({
       cancelled = true;
       if (renderTask) renderTask.cancel();
     };
-  }, [pdfDoc, pageNum, zoom, viewerWidth, lessonId, file.fileId]);
+  }, [pdfDoc, pageNum, zoom, viewerWidth, lessonId, file.fileId, onReadingView]);
 
   useEffect(() => {
     const onFs = () => setFullscreen(Boolean(document.fullscreenElement));
@@ -257,7 +259,7 @@ export function PdfViewer({
 }
 
 function saveReadingView(lessonId: string, fileId: string, page?: number, seconds?: number) {
-  void send('/learning/lessons/' + encodeURIComponent(lessonId) + '/reading/view', 'PUT', { fileId, page, seconds }).catch(() => {});
+  return send('/learning/lessons/' + encodeURIComponent(lessonId) + '/reading/view', 'PUT', { fileId, page, seconds });
 }
 
 export function PdfResourceDeck({
@@ -384,7 +386,7 @@ export function AuthorizedFilePreview({
   }, [badge, linkQuery.data?.url]);
 
   useEffect(() => {
-    if (lessonId && badge !== 'PDF' && badge !== 'VIDEO' && linkQuery.data?.url) saveReadingView(lessonId, file.fileId);
+    if (lessonId && badge !== 'PDF' && badge !== 'VIDEO' && linkQuery.data?.url) void saveReadingView(lessonId, file.fileId).catch(() => {});
   }, [badge, file.fileId, lessonId, linkQuery.data?.url]);
 
   if (badge === 'PDF') return <PdfViewer file={file} linkPath={resolvedLinkPath} lessonId={lessonId} />;
@@ -411,6 +413,8 @@ export function VideoLecturePlayer({
   videoProgress,
   student,
   onConfirmed,
+  onPlaybackProgress,
+  previousWatchedSeconds,
 }: {
   lessonId: string;
   sectionId: string;
@@ -423,6 +427,8 @@ export function VideoLecturePlayer({
   videoProgress?: VideoProgressRecord | null;
   student: boolean;
   onConfirmed: () => void;
+  onPlaybackProgress?: (watchedSeconds: number, durationSeconds: number) => Promise<void>;
+  previousWatchedSeconds?: number;
 }) {
   const uploadedVideo = files.find(f => f.mime?.startsWith('video/'));
   const fileLink = useData<LinkInfo>(
@@ -433,7 +439,8 @@ export function VideoLecturePlayer({
 
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
-  const [watched, setWatched] = useState(videoProgress?.watchedSeconds ?? 0);
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const [watched, setWatched] = useState(previousWatchedSeconds ?? videoProgress?.watchedSeconds ?? 0);
   const [duration, setDuration] = useState(videoProgress?.durationSeconds || durationHint || 0);
   const [playbackStarted, setPlaybackStarted] = useState((videoProgress?.watchedSeconds ?? 0) > 0 || complete);
   const [mediaError, setMediaError] = useState('');
@@ -443,6 +450,51 @@ export function VideoLecturePlayer({
   const [fullscreen, setFullscreen] = useState(false);
 
   const lastSyncedRef = useRef(0);
+  const playedAtMount = useRef(previousWatchedSeconds ?? 0);
+  const playbackCallback = useRef(onPlaybackProgress);
+  playbackCallback.current = onPlaybackProgress;
+
+  function reportPlayback(seconds: number, total: number, flush = false) {
+    if (!Number.isFinite(total) || total < 1) return;
+    const next = Math.min(Math.ceil(total), Math.floor(playedAtMount.current + seconds));
+    setWatched(next);
+    setDuration(Math.ceil(total));
+    if (next <= lastSyncedRef.current || (!flush && next - lastSyncedRef.current < 5)) return;
+    lastSyncedRef.current = next;
+    void playbackCallback.current?.(next, Math.ceil(total)).catch(err => {
+      lastSyncedRef.current = 0;
+      setMediaError((err as Error).message);
+    });
+  }
+
+  useEffect(() => {
+    if (!onPlaybackProgress || parsed?.type !== 'youtube' || !iframeRef.current) return;
+    const frame = iframeRef.current;
+    type Player = { getPlayerState(): number; getCurrentTime(): number; getDuration(): number; getPlaybackRate(): number };
+    const youtube = window as Window & { YT?: { Player?: new (iframe: HTMLIFrameElement) => Player } };
+    if (!document.querySelector('script[src="https://www.youtube.com/iframe_api"]')) {
+      const script = document.createElement('script');
+      script.src = 'https://www.youtube.com/iframe_api';
+      script.async = true;
+      document.head.append(script);
+    }
+    let player: Player | undefined;
+    let last = 0;
+    let elapsed = 0;
+    let wasPlaying = false;
+    const timer = window.setInterval(() => {
+      if (!player && youtube.YT?.Player) player = new youtube.YT.Player(frame);
+      if (typeof player?.getPlayerState !== 'function' || typeof player.getDuration !== 'function') return;
+      const playing = player.getPlayerState() === 1;
+      const position = player.getCurrentTime();
+      const change = position - last;
+      if (wasPlaying && change > 0 && change <= (player.getPlaybackRate() || 1) * 2) elapsed += change;
+      reportPlayback(elapsed, player.getDuration(), wasPlaying && !playing);
+      wasPlaying = playing;
+      last = position;
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [Boolean(onPlaybackProgress), parsed?.type, url]);
 
   const syncProgress = async (nextWatched: number, nextDur: number, nextMaxPos: number, confirmed?: boolean) => {
     if (!student) return;
@@ -464,7 +516,7 @@ export function VideoLecturePlayer({
 
   // Track active play timer for YouTube embeds when student starts playback or opens player interaction
   useEffect(() => {
-    if (!student || !parsed || parsed.type === 'direct' || !playbackStarted || complete) return;
+    if (onPlaybackProgress || !student || !parsed || parsed.type === 'direct' || !playbackStarted || complete) return;
     const interval = window.setInterval(() => {
       setWatched(prev => {
         const next = prev + 1;
@@ -476,7 +528,7 @@ export function VideoLecturePlayer({
       });
     }, 1000);
     return () => window.clearInterval(interval);
-  }, [student, parsed?.type, playbackStarted, complete, duration]);
+  }, [student, parsed?.type, playbackStarted, complete, duration, onPlaybackProgress]);
 
   useEffect(() => {
     const onFs = () => setFullscreen(Boolean(document.fullscreenElement));
@@ -491,6 +543,14 @@ export function VideoLecturePlayer({
   };
 
   const directSrc = uploadedVideo && fileLink.data ? resolveApiUrl(fileLink.data.url) : parsed?.type === 'direct' ? parsed.url : '';
+  const reportNativePlayback = (flush = false) => {
+    const video = videoRef.current;
+    if (!video) return;
+    let seconds = 0;
+    for (let index = 0; index < video.played.length; index++) seconds += video.played.end(index) - video.played.start(index);
+    const duration = Number.isFinite(video.duration) ? video.duration : video.ended ? video.currentTime : 0;
+    reportPlayback(seconds, duration, flush);
+  };
 
   return (
     <div className="video-lecture-card" ref={containerRef}>
@@ -542,6 +602,7 @@ export function VideoLecturePlayer({
             }}
             onPlay={() => setPlaybackStarted(true)}
             onTimeUpdate={() => {
+              if (onPlaybackProgress) return reportNativePlayback();
               const v = videoRef.current;
               if (!v) return;
               const cur = Math.round(v.currentTime);
@@ -555,19 +616,23 @@ export function VideoLecturePlayer({
               });
             }}
             onEnded={() => {
+              if (onPlaybackProgress) return reportNativePlayback(true);
               const v = videoRef.current;
               const dur = Math.round(v?.duration || duration);
               setWatched(prev => Math.max(prev, dur));
               void syncProgress(Math.max(watched, dur), dur, dur, false);
             }}
+            onPause={onPlaybackProgress ? () => reportNativePlayback(true) : undefined}
             onError={() => setMediaError('The video file could not be loaded or is unavailable.')}
           />
         </div>
       ) : parsed && (parsed.type === 'youtube' || parsed.type === 'youtube_playlist') ? (
         <div className="video-frame-wrap" onMouseDown={() => setPlaybackStarted(true)}>
           <iframe
+            ref={iframeRef}
             className="video-iframe"
-            src={parsed.embedUrl + (parsed.embedUrl.includes('?') ? '&' : '?') + 'rel=0&modestbranding=1'}
+            src={parsed.embedUrl + (parsed.embedUrl.includes('?') ? '&' : '?') + 'rel=0&modestbranding=1' +
+              (onPlaybackProgress ? '&enablejsapi=1&origin=' + encodeURIComponent(window.location.origin) : '')}
             title={title}
             allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
             allowFullScreen
@@ -587,7 +652,7 @@ export function VideoLecturePlayer({
             Playing via privacy-enhanced YouTube embed. If the video shows “Video unavailable” or “Playback on other websites has been disabled”, it may be private, deleted, or restricted by the uploader.
           </small>
           <div className="actions">
-            {!playbackStarted && student && !complete && (
+            {!onPlaybackProgress && !playbackStarted && student && !complete && (
               <button type="button" className="button secondary" onClick={() => setPlaybackStarted(true)}>
                 Start watch timer
               </button>
@@ -599,7 +664,7 @@ export function VideoLecturePlayer({
         </div>
       )}
 
-      {student && (
+      {student && !onPlaybackProgress && (
         <div className="video-confirm-box">
           {complete ? (
             <Status message="Video lecture watched and confirmed complete." />

@@ -144,6 +144,8 @@ export async function requireActivity(studentId: string, lessonId: string, kind:
 
 export async function finishPath(studentId: string, lessonId: string, tx: Prisma.TransactionClient = db) {
   const state = await pathState(studentId, lessonId, tx);
+  const lesson = await tx.lesson.findUniqueOrThrow({ where: { id: lessonId }, select: { dayLearningMaterial: true } });
+  if (lesson.dayLearningMaterial) return state;
   if (state.managed && state.steps.length && !state.waiting) {
     const key = { studentId, lessonId };
     await tx.lessonProgress.upsert({ where: { studentId_lessonId: key }, update: {}, create: key });
@@ -157,11 +159,13 @@ export async function finishLegacyReading(studentId: string, lessonId: string, t
   const confirmed = await tx.lessonReading.findMany({ where: { ...key, confirmedAt: { not: null } }, select: { resourceKey: true } });
   if (!confirmed.length) return 'the lesson reading';
   const lesson = await tx.lesson.findUniqueOrThrow({ where: { id: lessonId }, select: {
+    dayLearningMaterial: true,
     files: { where: { published: true }, select: { id: true, mime: true } },
     quizzes: { where: { required: true, isPublished: true, status: 'READY', archivedAt: null, attempts: { none: { studentId, passed: true } } }, select: { id: true, versionGroupId: true } },
     assignments: { where: { submissions: { none: { studentId } } }, select: { id: true }, take: 1 },
     module: { select: { course: { select: { requireRequiredQuizzes: true, requireAllAssignments: true } } } },
   } });
+  if (lesson.dayLearningMaterial) return 'the day assessment';
   const files = lesson.files.filter(file => isReadingFile(file.mime));
   if (!files.length || files.some(file => !confirmed.some(record => record.resourceKey === file.id))) return 'the lesson reading';
   const { requireRequiredQuizzes, requireAllAssignments } = lesson.module.course;

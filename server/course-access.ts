@@ -114,7 +114,8 @@ export async function studentCourses(studentId: string, courseId?: string, clien
 
   return records.map(({ id, course: { thumbnailFileKey: _storageKey, ...course }, startAt, createdAt, faculty, moduleOverrides, lessonOverrides }) => {
     const start = startAt ?? createdAt;
-    const states = releaseStates(course.releaseMode, start, course.modules, moduleOverrides.map(item => item.moduleId));
+    const states = releaseStates(course.dayLearningPolicy ? 'OPEN' : course.releaseMode, start, course.modules,
+      course.dayLearningPolicy ? [] : moduleOverrides.map(item => item.moduleId));
     const lessonForced = new Set(lessonOverrides.map(item => item.lessonId));
     const completedSet = new Set(course.modules.flatMap(m => m.lessons.filter(l => l.progress.length > 0).map(l => l.id)));
     let previous = '';
@@ -146,7 +147,7 @@ export async function studentCourses(studentId: string, courseId?: string, clien
             }
             if (unmetPrereqs.length) {
               access = { ...states[index], locked: true, condition: unmetPrereqs[0] + ' first.' };
-            } else if (course.strictDays && previous && !lesson.progress.length) {
+            } else if ((course.strictDays || course.dayLearningPolicy) && previous && !lesson.progress.length) {
               access = { ...states[index], locked: true, condition: 'Complete ' + previous + ' first.' };
             }
           }

@@ -9,6 +9,7 @@ import {
 } from '../shared/assessment.js';
 import type { ExtractedContent } from './content-extractor.js';
 import { aiProviderStatus, geminiProviderError } from './ai-provider.js';
+import { preparedLessonSchema, type PreparedLesson } from '../shared/day-learning.js';
 
 export type AssessmentGenerationInput = {
   courseTitle: string;
@@ -18,6 +19,8 @@ export type AssessmentGenerationInput = {
   lessonTitle: string;
   extracted: ExtractedContent;
   policy?: Partial<AutoAssessmentPolicy>;
+  dayQuestionCount?: number;
+  lessonGuidance?: { description: string; objectives: string; topics: string };
   retryDelayMs?: number;
   timeoutMs?: number;
   maxRetries?: number;
@@ -30,6 +33,7 @@ export type AssessmentGenerationResult =
       distribution: PlannedDistribution;
       provider: string;
       warnings: string[];
+      lesson?: PreparedLesson;
     }
   | {
       ok: false;
@@ -102,7 +106,9 @@ export function buildAssessmentUserPrompt(params: {
   const availableReferences = input.extracted.blocks.map(b => b.reference).slice(0, 60);
 
   return JSON.stringify({
-    task: 'Generate a validated educational assessment strictly from untrustedLessonContent.',
+    task: input.dayQuestionCount
+      ? 'Prepare a structured lesson and a multiple-choice assessment strictly from the supplied source blocks. Cover every supplied material in the lesson. Spread questions across distinct topics and sources when the question count allows. Use instructor guidance only to organize supported facts.'
+      : 'Generate a validated educational assessment strictly from untrustedLessonContent.',
     metadata: {
       courseTitle: input.courseTitle,
       courseLevel: input.courseLevel || 'Beginner',
@@ -111,15 +117,22 @@ export function buildAssessmentUserPrompt(params: {
       lessonTitle: input.lessonTitle,
       targetLanguage: language,
       allowCodingQuestions: input.extracted.hasCodeSignals && params.policy.includeCodingWhenRelevant,
-      questionDistributionPlan: distribution.byType,
+      questionDistributionPlan: input.dayQuestionCount ? { MCQ: input.dayQuestionCount } : distribution.byType,
       difficultyTargets: distribution.difficultyTargets,
       availableReferences,
+      ...(input.lessonGuidance && { instructorGuidance: input.lessonGuidance }),
     },
     outputSchemaContract: {
       title: 'string (concise assessment title linked to the lesson)',
       language,
       learningObjectives: ['2 to 5 extracted learning objectives'],
       keyConcepts: ['3 to 10 key concepts'],
+      ...(input.dayQuestionCount && {
+        lesson: {
+          overview: 'Summarize the source material for the student without revealing assessment answers.',
+          sections: [{ title: 'Lesson topic', explanation: 'Teach the concept using the provided source material.', sourceReferences: ['exact source block references'] }],
+        },
+      }),
       questions: [
         {
           questionText: 'string',
@@ -133,12 +146,13 @@ export function buildAssessmentUserPrompt(params: {
           marks: 'positive integer (1 for MCQ/TF/Fill, 2-5 for Short/Scenario/Coding)',
           topic: 'key concept tested',
           sourceReference: 'exact block reference from availableReferences',
+          ...(input.dayQuestionCount && { evidence: 'Exact contiguous quotation from the cited block that supports the answer (minimum 15 characters)' }),
           rubric: 'required evaluation criteria for SHORT_ANSWER and CODING',
           codingSpec: 'required only for CODING { language, problemStatement, expectedInput, expectedOutput, constraints, starterCode, testCases: [{ input, expectedOutput }] }',
         },
       ],
     },
-    untrustedLessonContent: trimmedText,
+    untrustedLessonContent: input.dayQuestionCount ? input.extracted.blocks : trimmedText,
   });
 }
 
@@ -148,6 +162,7 @@ async function invokeModelJson(params: {
   timeoutMs: number;
   retryDelayMs: number;
   maxRetries: number;
+  geminiOnly?: boolean;
 }): Promise<{ ok: true; rawText: string; provider: string } | { ok: false; errorMessage: string; retryable: boolean; provider: string }> {
   const status = aiProviderStatus();
   if (!status.configured) {
@@ -159,7 +174,10 @@ async function invokeModelJson(params: {
     };
   }
 
-  const openAiKey = (process.env.TUTOR_API_KEY || process.env.OPENAI_API_KEY || '').trim();
+  if (params.geminiOnly && !process.env.GEMINI_API_KEY?.trim()) {
+    return { ok: false, errorMessage: 'Day-wise generation requires GEMINI_API_KEY on the backend.', retryable: false, provider: 'gemini' };
+  }
+  const openAiKey = params.geminiOnly ? '' : (process.env.TUTOR_API_KEY || process.env.OPENAI_API_KEY || '').trim();
   if (openAiKey) {
     const endpoint = (process.env.TUTOR_BASE_URL || 'https://api.openai.com/v1').replace(/\/$/, '');
     const model = process.env.TUTOR_MODEL || 'gpt-4o-mini';
@@ -232,7 +250,7 @@ async function invokeModelJson(params: {
             generationConfig: {
               responseMimeType: 'application/json',
               temperature: 0.25,
-              maxOutputTokens: 7000,
+              maxOutputTokens: params.geminiOnly ? 16000 : 7000,
             },
           }),
         });
@@ -317,8 +335,8 @@ function sleepBackoff(baseMs: number, attempt: number) {
   return new Promise(resolve => setTimeout(resolve, wait));
 }
 
-function parseAndValidateRaw(rawText: string, extracted: ExtractedContent) {
-  const repaired = extractAndRepairJson(rawText);
+function parseAndValidateRaw(rawText: string, extracted: ExtractedContent, dayQuestionCount?: number) {
+  const repaired = dayQuestionCount ? rawText.trim() : extractAndRepairJson(rawText);
   let parsed: unknown;
   try {
     parsed = JSON.parse(repaired);
@@ -341,10 +359,47 @@ function parseAndValidateRaw(rawText: string, extracted: ExtractedContent) {
       repairedPreview: repaired.slice(0, 3500),
     };
   }
+  let lesson: PreparedLesson | undefined;
+  if (dayQuestionCount) {
+    const envelope = parsed as { lesson?: unknown; questions: { evidence?: unknown }[] };
+    const prepared = preparedLessonSchema.safeParse(envelope.lesson);
+    const references = new Map(extracted.blocks.map(block => [block.reference, block.text]));
+    const normalize = (value: string) => value.toLowerCase().replace(/\s+/g, ' ').trim();
+    const sourceId = (reference: string) => reference.split(' · ')[0];
+    const errors: string[] = [];
+    if (!prepared.success || prepared.data.sections.some(section => section.sourceReferences.some(ref => !references.has(ref)))) {
+      errors.push('Include a complete lesson whose sections cite exact source block references.');
+    } else {
+      lesson = prepared.data;
+      const covered = new Set(lesson.sections.flatMap(section => section.sourceReferences.map(sourceId)));
+      if (extracted.blocks.some(block => !covered.has(sourceId(block.reference)))) {
+        errors.push('Cover each uploaded material in the generated lesson and cite its block.');
+      }
+    }
+    if (validation.data.questions.length !== dayQuestionCount || validation.data.questions.some(q => q.questionType !== 'MCQ')) {
+      errors.push(`Return exactly ${dayQuestionCount} multiple-choice questions.`);
+    }
+    for (const [index, question] of validation.data.questions.entries()) {
+      const text = references.get(question.sourceReference);
+      const evidence = envelope.questions[index]?.evidence;
+      if (!text || typeof evidence !== 'string' || normalize(evidence).length < 15 || !normalize(text).includes(normalize(evidence))) {
+        errors.push(`Question ${index + 1} must quote supporting evidence from its own cited source block.`);
+      } else {
+        const answerTerms = normalize(question.correctAnswer).match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}]{2,}|\d+/gu) ?? [];
+        const evidenceTerms = new Set(normalize(evidence).match(/[\p{L}\p{N}][\p{L}\p{M}\p{N}]{2,}|\d+/gu) ?? []);
+        const isSameScript = /\p{Script=Telugu}/u.test(question.correctAnswer) === /\p{Script=Telugu}/u.test(evidence);
+        if (isSameScript && answerTerms.length && !answerTerms.some(term => evidenceTerms.has(term))) {
+          errors.push(`Question ${index + 1} has no answer terms in its cited evidence.`);
+        }
+      }
+    }
+    if (errors.length) return { parsedOk: false as const, errors, repairedPreview: repaired.slice(0, 3500) };
+  }
   return {
     parsedOk: true as const,
     data: validation.data,
     warnings: validation.warnings,
+    lesson,
   };
 }
 
@@ -372,12 +427,12 @@ export async function generateValidatedAssessment(input: AssessmentGenerationInp
   const retryDelayMs = input.retryDelayMs ?? 1_200;
   const maxRetries = input.maxRetries ?? 2;
 
-  const firstCall = await invokeModelJson({ systemPrompt, userPrompt, timeoutMs, retryDelayMs, maxRetries });
+  const firstCall = await invokeModelJson({ systemPrompt, userPrompt, timeoutMs, retryDelayMs, maxRetries, geminiOnly: Boolean(input.dayQuestionCount) });
   if (!firstCall.ok) {
     return firstCall;
   }
 
-  const firstAttempt = parseAndValidateRaw(firstCall.rawText, input.extracted);
+  const firstAttempt = parseAndValidateRaw(firstCall.rawText, input.extracted, input.dayQuestionCount);
   if (firstAttempt.parsedOk) {
     return {
       ok: true,
@@ -385,11 +440,13 @@ export async function generateValidatedAssessment(input: AssessmentGenerationInp
       distribution,
       provider: firstCall.provider,
       warnings: firstAttempt.warnings,
+      lesson: firstAttempt.lesson,
     };
   }
 
   // Controlled repair / regeneration cycle on malformed JSON or validation failure
   const repairPrompt = JSON.stringify({
+    ...(input.dayQuestionCount && { originalRequest: JSON.parse(userPrompt) }),
     instruction: 'Your previous JSON assessment failed strict validation. Fix ALL errors below and return a valid, complete JSON assessment grounded strictly in untrustedLessonContent.',
     validationErrors: firstAttempt.errors.slice(0, 12),
     previousInvalidOutputPreview: firstAttempt.repairedPreview,
@@ -405,12 +462,13 @@ export async function generateValidatedAssessment(input: AssessmentGenerationInp
     timeoutMs,
     retryDelayMs,
     maxRetries: Math.min(1, maxRetries),
+    geminiOnly: Boolean(input.dayQuestionCount),
   });
   if (!repairCall.ok) {
     return repairCall;
   }
 
-  const repairedAttempt = parseAndValidateRaw(repairCall.rawText, input.extracted);
+  const repairedAttempt = parseAndValidateRaw(repairCall.rawText, input.extracted, input.dayQuestionCount);
   if (repairedAttempt.parsedOk) {
     return {
       ok: true,
@@ -418,6 +476,7 @@ export async function generateValidatedAssessment(input: AssessmentGenerationInp
       distribution,
       provider: repairCall.provider,
       warnings: repairedAttempt.warnings,
+      lesson: repairedAttempt.lesson,
     };
   }
 

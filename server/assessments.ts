@@ -1,4 +1,6 @@
 import { Router } from 'express';
+import type { Prisma } from '@prisma/client';
+import { preparedLessonSchema } from '../shared/day-learning.js';
 import { z } from 'zod';
 import {
   assessmentDifficulties,
@@ -13,7 +15,7 @@ import { actor, audit, courseScope, db, ensure, id, label, numeric, roles, route
 import { accessibleLesson } from './course-access.js';
 import { extractLessonTextDetails, extractMaterialByMime, sha256Hex } from './content-extractor.js';
 import { readStoredFile } from './teaching-storage.js';
-import { enqueueLessonAssessmentJob, getAutoAssessmentConfig, kickAssessmentWorker, processJobById } from './assessment-jobs.js';
+import { enqueueDayLearning, enqueueLessonAssessmentJob, getAutoAssessmentConfig, kickAssessmentWorker, processJobById } from './assessment-jobs.js';
 import { sectionCategory, sectionsSchema } from '../shared/studio.js';
 import { finishPath } from './studio-access.js';
 
@@ -163,6 +165,12 @@ async function handleGenerateRequest(
   }).parse(req.body ?? {});
 
   const forceRegenerate = body.forceRegenerate ?? defaultForce;
+  if (lesson.dayLearningMaterial) {
+    const result = await enqueueDayLearning(lesson.id, user.id, forceRegenerate);
+    ensure(result?.job, 422, 'Add learning materials and enable automatic generation before generating a day assessment.');
+    res.status(result.deduplicated ? 200 : 202).json(result);
+    return;
+  }
   let sourceKind = body.sourceKind;
   let contentId = body.contentId;
   let sourceName = lesson.title;
@@ -395,6 +403,7 @@ assessmentsRouter.post('/assessments/:id/unpublish', admin, route(async (req, re
 }));
 
 const updateAssessmentSchema = z.object({
+  preparedLesson: preparedLessonSchema.optional(),
   title: label.optional(),
   durationSeconds: numeric(30, 14400).optional(),
   passPercent: numeric(1, 100).optional(),
@@ -433,7 +442,19 @@ assessmentsRouter.patch('/assessments/:id', admin, route(async (req, res) => {
       'Scoring and time limit are locked once student attempts exist.',
     );
 
-    const { questions, ...meta } = data;
+    const { questions, preparedLesson, ...changes } = data;
+    ensure(quiz.generationSource !== 'AI_DAY' || changes.required !== false, 400, 'Day assessments are required.');
+    if (preparedLesson) ensure(quiz.generationSource === 'AI_DAY' && quiz.preparedLesson && typeof quiz.preparedLesson === 'object' && !Array.isArray(quiz.preparedLesson), 400, 'A prepared day lesson is required.');
+    const existingPrepared = quiz.preparedLesson as Prisma.JsonObject | null;
+    const meta = { ...changes, ...(preparedLesson && { preparedLesson: { ...existingPrepared, ...preparedLesson } }) };
+    if (questions && quiz.generationSource === 'AI_DAY') {
+      for (const question of questions) {
+        ensure(question.questionType === 'MCQ' && question.options.length === 4 &&
+          new Set(question.options.map(option => option.toLowerCase())).size === 4 && question.correct != null && question.correct < 4,
+        400, 'Each day assessment question needs four distinct options and one correct answer.');
+        question.correctAnswerText = question.options[question.correct];
+      }
+    }
     if (!questions) {
       const saved = await tx.quiz.update({ where: { id: quiz.id }, data: meta, include: adminAssessmentInclude });
       await audit(tx, user, 'assessment.update', quiz.id);
@@ -621,7 +642,11 @@ export async function triggerAutoAssessmentForTextLesson(params: {
   actorId: string;
   actorRole: string;
 }) {
-  if (params.actorRole !== 'ADMIN') return null;
+  // Content authors can be faculty or administrators. Both roles have already
+  // passed the surrounding studio/course-scope authorization checks; preventing
+  // faculty here made their successful uploads look as though automation worked
+  // while no job was ever queued.
+  if (!['ADMIN', 'FACULTY'].includes(params.actorRole)) return null;
   const lesson = await db.lesson.findUnique({
     where: { id: params.lessonId },
     select: { id: true, day: true, title: true, draft: true, live: true, content: true },
@@ -649,7 +674,7 @@ export async function triggerAutoAssessmentForUploadedFile(params: {
   actorId: string;
   actorRole: string;
 }) {
-  if (params.actorRole !== 'ADMIN') return null;
+  if (!['ADMIN', 'FACULTY'].includes(params.actorRole)) return null;
   return enqueueLessonAssessmentJob({
     lessonId: params.lessonId,
     contentId: params.contentId,

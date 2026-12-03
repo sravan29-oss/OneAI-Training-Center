@@ -10,6 +10,7 @@ export type User = { id: string; name: string; email: string; roleName: Role; ac
 export type AccessState = { locked: boolean; condition: string | null; unlockAt: string | null; overridden: boolean };
 export type CourseStatus = 'DRAFT' | 'REVIEW' | 'PUBLISHED' | 'ARCHIVED';
 export type Course = {
+  dayLearningPolicy?: import('../shared/day-learning').DayLearningPolicy | null;
   prerequisiteCourseId?: string | null;
   id: string;
   slug: string;
@@ -116,6 +117,7 @@ export type LessonPathState = {
   steps: PathStep[];
 };
 export type Lesson = Omit<LessonSummary, 'progress'> & {
+  dayLearning?: boolean;
   content: LessonContent;
   sections?: PathStep[];
   path?: LessonPathState | null;
@@ -163,6 +165,7 @@ export type Quiz = {
   title: string;
   passPercent: number;
   maxAttempts: number;
+  attemptsRemaining?: number;
   durationSeconds: number;
   required: boolean;
   totalMarks?: number;
@@ -226,6 +229,7 @@ export type ContentProcessingJobItem = {
   } | null;
 };
 export type AdminAssessmentItem = {
+  preparedLesson?: import('../shared/day-learning').PreparedLesson;
   id: string;
   courseId?: string | null;
   moduleId?: string | null;

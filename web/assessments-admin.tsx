@@ -193,6 +193,15 @@ export function AssessmentPreviewModal({
             </ul>
           </div>
         )}
+        {assessment.preparedLesson && <div className="stack">
+          <h3>Generated lesson</h3>
+          <p>{assessment.preparedLesson.overview}</p>
+          {assessment.preparedLesson.sections.map((section, index) => <article className="card" key={index}>
+            <h4>{section.title}</h4>
+            <p>{section.explanation}</p>
+            <ul>{section.sourceReferences.map(reference => <li key={reference}>{reference}</li>)}</ul>
+          </article>)}
+        </div>}
 
         <div className="stack">
           {assessment.questions.map((q, idx) => (
