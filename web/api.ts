@@ -61,6 +61,7 @@ export type AvailableCourse = {
 export type Module = { id: string; title: string; position: number; lessons: LessonSummary[]; access?: AccessState };
 export type LessonSummary = {
   dayLearning?: boolean;
+  materialPlan?: boolean;
   id: string;
   title: string;
   day: number;

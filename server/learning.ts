@@ -127,7 +127,11 @@ learning.get('/courses', route(async (_req, res) => {
   });
   res.json(courses.map(course => ({
     ...course, modules: course.modules.map(module => ({
-      ...module, lessons: module.lessons.map(({ dayLearningMaterial, ...lesson }) => ({ ...lesson, dayLearning: Boolean(dayLearningMaterial) })),
+      ...module, lessons: module.lessons.map(({ dayLearningMaterial, ...lesson }) => ({
+        ...lesson,
+        dayLearning: Boolean(dayLearningMaterial),
+        materialPlan: Boolean(dayMaterialSchema.safeParse(dayLearningMaterial).data?.generationKey),
+      })),
     })),
   })));
 }));

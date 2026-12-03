@@ -885,7 +885,7 @@ function CourseBuilderCard({
           <CourseBuilderForm course={course} courses={courses} expanded={editOpen} onExpandedChange={setEditOpen} />
           <CourseResourcesPanel course={course} open={resourcesOpen} onToggle={setResourcesOpen} />
           {resourcesOpen && <LessonAutoAssessmentPanel courseId={course.id} admin={admin} />}
-          {(!course.dayLearningPolicy || course.modules.some(module => module.lessons.some(lesson => !lesson.dayLearning))) && <details className="card expandable">
+          {(!course.dayLearningPolicy || course.modules.some(module => module.lessons.some(lesson => !lesson.dayLearning || lesson.materialPlan))) && <details className="card expandable">
             <summary>Add weekly module</summary>
             <form
               className="form"
@@ -899,14 +899,15 @@ function CourseBuilderCard({
               }}
             >
               <label>Week title<input name="title" required /></label>
-              <label>Week number<input type="number" name="position" required min={1} max={200} defaultValue={course.modules.length + 1} /></label>
+              <label>Week number<input type="number" name="position" required min={1} max={200}
+                defaultValue={Math.max(0, ...course.modules.filter(module => !module.lessons.some(lesson => lesson.materialPlan)).map(module => module.position)) + 1} /></label>
               <button className="button primary" disabled={action.pending}>Add module</button>
             </form>
           </details>}
         </>
       )}
 
-      {course.modules.map((module, idx) => (!course.dayLearningPolicy || module.lessons.some(lesson => !lesson.dayLearning)) && (
+      {course.modules.map((module, idx) => (!course.dayLearningPolicy || !module.lessons.length || module.lessons.some(lesson => !lesson.dayLearning)) && (
         <ModuleCard
           key={module.id}
           course={course}

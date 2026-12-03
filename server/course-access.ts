@@ -1,4 +1,5 @@
 import type { CourseReleaseMode, Prisma } from '@prisma/client';
+import { dayMaterialSchema } from '../shared/day-learning.js';
 import { courseScope, db, ensure, studentCourseScope, type Identity } from './core.js';
 
 export const moduleOrder = { position: 'asc' } as const;
@@ -127,6 +128,8 @@ export async function studentCourses(studentId: string, courseId?: string, clien
       enrollment: { id, status: 'ACTIVE' as const, startAt: start, enrolledAt: createdAt, facultyName: faculty?.user.name ?? null },
       modules: course.modules.map((module, index) => ({
         ...module,
+        position: module.lessons.some(lesson => dayMaterialSchema.safeParse(lesson.dayLearningMaterial).data?.generationKey)
+          ? index + 1 : module.position,
         access: states[index],
         lessons: module.lessons.map(lesson => {
           const overridden = lessonForced.has(lesson.id) || states[index].overridden;

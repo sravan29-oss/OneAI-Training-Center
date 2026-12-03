@@ -115,7 +115,7 @@ export async function planCourseMaterialGeneration(
     const generatedModule = course.modules.find(module => module.lessons.some(lesson =>
       dayMaterialSchema.safeParse(lesson.dayLearningMaterial).data?.generationKey));
     const moduleId = generatedModule?.id ?? (await tx.courseModule.create({ data: {
-      courseId, position: (course.modules.at(-1)?.position ?? 0) + 1, title: 'Learning plan from course materials',
+      courseId, position: Math.max(200, course.modules.at(-1)?.position ?? 0) + 1, title: 'Learning plan from course materials',
     } })).id;
     const usedDays = new Set(existing.map(lesson => lesson.day));
     const saved = [];
