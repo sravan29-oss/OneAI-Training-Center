@@ -80,18 +80,23 @@ test('three source-grounded days preserve student progression, failures, retries
     else process.env.RENDER_GIT_COMMIT = oldRelease;
   }
 
+  let multimediaExtractions = 0;
   globalThis.fetch = async (url, init) => {
     if (!String(url).startsWith('https://generativelanguage.googleapis.com/')) return fetchOriginal(url, init);
     const body = JSON.parse(String(init?.body));
     const parts = body.contents[0].parts;
     const modelResponse = (value: unknown) => Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify(value) }] } }] });
     if (parts.some((part: Record<string, unknown>) => part.inlineData || part.inline_data)) {
+      multimediaExtractions++;
       return modelResponse({ extractedText: logoDescription, summary: '', limitations: [] });
     }
-    const rawPrompt = JSON.parse(parts[0].text);
-    const prompt = rawPrompt.originalRequest ?? rawPrompt;
-    const day = prompt.metadata.lessonDay as number;
-    const blocks = prompt.untrustedLessonContent as { text: string; reference: string }[];
+    const prompt = JSON.parse(parts[0].text);
+    if (prompt.task === 'verify-question-evidence') {
+      return modelResponse({ verdicts: prompt.untrustedQuestions.map(({ slot }: { slot: number }) => ({ slot, supported: true })) });
+    }
+    if (prompt.task === 'repair-questions' || prompt.task === 'replace-questions') return modelResponse({ questions: [] });
+    const day = (prompt.metadata?.lessonDay ?? prompt.day) as number;
+    const blocks = prompt.untrustedLessonContent as { text: string; reference: string; documentId: string; blockId: string }[];
     const allText = blocks.map(block => block.text).join(' ');
     receivedSources.set(day, allText);
     const source = blocks.find(block => block.text.includes(inputs[day - 1].split('. ')[0]));
@@ -109,7 +114,8 @@ test('three source-grounded days preserve student progression, failures, retries
         questionType: 'MCQ', options: [sentence, 'Energy is destroyed when it is observed', 'Measurements are unnecessary', 'No process is described'],
         correctIndex: 0, correctAnswer: sentence, explanation: sentence,
         difficulty: index ? 'INTERMEDIATE' : 'FOUNDATION', marks: 1, topic: sentence.split(' ').slice(0, 3).join(' '),
-        sourceReference: source.reference, evidence: invalidEvidence ? 'This sentence was invented outside the source.' : sentence,
+        documentId: source.documentId, blockId: source.blockId,
+        evidence: invalidEvidence ? 'This sentence was invented outside the source.' : sentence,
       })),
     });
   };
@@ -245,14 +251,37 @@ test('three source-grounded days preserve student progression, failures, retries
   assert.equal((await attempt(quizzes[2].id, freshToken, true)).passed, true);
   assert.ok(await db.auditLog.findFirst({ where: { actorId: student.id, action: 'learning.day_course_completed', target: courseId } }));
 
+  const visibleDay = await db.lesson.findUniqueOrThrow({ where: { id: day1 } });
+  await db.lesson.update({ where: { id: day1 }, data: {
+    dayLearningMaterial: { ...(visibleDay.dayLearningMaterial as object), description: 'A revised instructor draft.' },
+  } });
+  const duringDraft = await request(lessonPath(day1), 200, freshToken);
+  assert.equal(duringDraft.quiz.id, quizzes[0].id);
+  assert.notEqual(duringDraft.preparedLesson.material.description, 'A revised instructor draft.');
+  await request('/learning/assessments/' + quizzes[0].id, 200, freshToken);
   invalidEvidence = true;
+  const extractedBefore = await db.daySourceExtraction.findMany({ where: { lessonId: day1 }, orderBy: { sourceId: 'asc' } });
+  const multimediaBefore = multimediaExtractions;
+  assert.ok(extractedBefore.length > 0);
   const broken = await request('/studio/lessons/' + day1 + '/day-learning/regenerate', 202, faculty.token, 'POST');
   await processJobById(broken.id, { retryDelayMs: 5, timeoutMs: 5000 });
-  assert.equal((await db.contentProcessingJob.findUniqueOrThrow({ where: { id: broken.id } })).status, 'FAILED');
+  const failed = await db.contentProcessingJob.findUniqueOrThrow({ where: { id: broken.id } });
+  assert.equal(failed.status, 'FAILED');
+  assert.equal(failed.assessmentId, null);
+  assert.match(failed.errorMessage ?? '', /after repair and replacement/);
+  assert.deepEqual(failed.generationPhases, {
+    learning: { status: 'READY' }, assessment: { status: 'FAILED', error: failed.errorMessage },
+  });
+  assert.ok(failed.generationResult);
+  assert.ok((failed.sourceProgress as { status: string }[]).every(source => source.status === 'EXTRACTED'));
+  await request(coursePath + '/publish', 409, admin.token, 'POST');
   assert.ok(await db.notification.findFirst({ where: { userId: faculty.id, message: { contains: course.title } } }));
   invalidEvidence = false;
   const repaired = await request('/studio/lessons/' + day1 + '/day-learning/regenerate', 202, faculty.token, 'POST');
   await processJobById(repaired.id, { retryDelayMs: 5, timeoutMs: 5000 });
+  assert.equal((await db.contentProcessingJob.findUniqueOrThrow({ where: { id: repaired.id } })).status, 'READY');
+  assert.deepEqual(await db.daySourceExtraction.findMany({ where: { lessonId: day1 }, orderBy: { sourceId: 'asc' } }), extractedBefore);
+  assert.equal(multimediaExtractions, multimediaBefore);
   await request(coursePath + '/publish', 204, admin.token, 'POST');
   assert.equal(await db.quizAttempt.count({ where: { quizId: quizzes[0].id, studentId: student.id } }), 3);
   assert.ok((await request(lessonPath(day1), 200, freshToken)).completedAt);

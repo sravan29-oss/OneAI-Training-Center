@@ -148,6 +148,7 @@ model CourseModule {
 }
 model Lesson {
   dayLearningMaterial Json?
+  publishedDayLearning Json?
   dayLearningRecords DayLearningRecord[]
   readings LessonReading[]
   visible Boolean @default(false)
@@ -184,6 +185,7 @@ model Lesson {
   quizzes Quiz[]
   attendance Attendance[]
   processingJobs ContentProcessingJob[]
+  daySourceExtractions DaySourceExtraction[]
   @@unique([moduleId, day])
 }
 model Enrollment {
@@ -333,6 +335,7 @@ model Question {
   marks Int @default(1)
   topic String @default("")
   sourceReference String @default("")
+  sourceEvidence QuestionSourceEvidence?
   text String
   explanation String
   correctAnswerText String @default("")
@@ -342,6 +345,14 @@ model Question {
   options QuizOption[]
   answers QuizAnswer[]
   @@unique([quizId, revision, position])
+}
+model QuestionSourceEvidence {
+  questionId String @id
+  question Question @relation(fields: [questionId], references: [id], onDelete: Cascade)
+  documentId String
+  blockId String
+  quote String
+  page Int?
 }
 model QuizOption {
   id String @id @default(cuid())
@@ -390,6 +401,15 @@ model QuizAnswer {
   option QuizOption? @relation(fields: [optionId], references: [id], onDelete: Restrict)
   @@id([attemptId, questionId])
 }
+model DaySourceExtraction {
+  lessonId String
+  sourceId String
+  sourceKey String
+  blocks Json
+  hasCodeSignals Boolean
+  lesson Lesson @relation(fields: [lessonId], references: [id], onDelete: Cascade)
+  @@id([lessonId, sourceId])
+}
 model ContentProcessingJob {
   id String @id @default(cuid())
   courseId String
@@ -409,6 +429,7 @@ model ContentProcessingJob {
   limitations Json @default("[]")
   configSnapshot Json @default("{}")
   generationResult Json?
+  generationPhases Json?
   sourceProgress Json @default("[]")
   retryCount Int @default(0)
   maxRetries Int @default(3)

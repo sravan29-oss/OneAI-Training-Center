@@ -3,7 +3,7 @@ import { isReadingFile, isReadingSection } from '../shared/studio.js';
 import { accessibleLesson } from './course-access.js';
 import { ensure, type Identity } from './core.js';
 import { finishLegacyReading, finishPath, pathState } from './studio-access.js';
-import { dayMaterialSchema } from '../shared/day-learning.js';
+import { dayMaterialSchema, publishedDayLearningSchema } from '../shared/day-learning.js';
 import { dayStudentFiles } from './day-learning-access.js';
 
 const fileFields = { id: true, title: true, name: true, mime: true, pageCount: true } as const;
@@ -15,8 +15,9 @@ function readingFiles(tx: Prisma.TransactionClient, lessonId: string, ids?: stri
 
 export async function recordReadingView(tx: Prisma.TransactionClient, user: Identity, lessonId: string, input: { fileId: string; page?: number; seconds?: number }) {
   const lesson = await accessibleLesson(user, lessonId, tx);
+  const publishedMaterial = publishedDayLearningSchema.safeParse(lesson.publishedDayLearning).data?.material;
   const [file] = lesson.dayLearningMaterial
-    ? (await dayStudentFiles(tx, lesson.id, dayMaterialSchema.parse(lesson.dayLearningMaterial))).filter(item => item.id === input.fileId && isReadingFile(item.mime))
+    ? (await dayStudentFiles(tx, lesson.id, publishedMaterial ?? dayMaterialSchema.parse(lesson.dayLearningMaterial))).filter(item => item.id === input.fileId && isReadingFile(item.mime))
     : await readingFiles(tx, lesson.id, [input.fileId]);
   ensure(file, 404, 'Lesson resource unavailable');
   if (lesson.managed && !lesson.dayLearningMaterial) {

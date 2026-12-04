@@ -171,7 +171,7 @@ export function StudentAssessmentCard({
           )}
         </div>
 
-        {!active && !quiz.archivedVersion && (
+        {!active && (!quiz.archivedVersion || quiz.generationSource === 'AI_DAY' && activeOngoing) && (
           <button
             className="button primary"
             disabled={busy || (!activeOngoing && remainingAttempts <= 0)}

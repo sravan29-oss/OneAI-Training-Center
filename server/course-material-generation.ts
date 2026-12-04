@@ -162,7 +162,7 @@ export async function materialGenerationJobs(courseId: string) {
     orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 150,
     select: {
       id: true, lessonId: true, moduleId: true, sourceHash: true, status: true, progress: true, stageMessage: true,
-      errorMessage: true, sourceProgress: true, assessmentId: true, generationResult: true, configSnapshot: true,
+      errorMessage: true, sourceProgress: true, assessmentId: true, generationResult: true, generationPhases: true, configSnapshot: true,
       lesson: { select: { day: true, title: true, visible: true, dayLearningMaterial: true } },
       assessment: { select: { title: true, isPublished: true, archivedAt: true } },
     },

@@ -62,3 +62,21 @@ export const lessonGenerationResultSchema = z.object({
   learningObjectives: z.array(z.string().trim().min(3).max(300)).min(1).max(12),
   keyConcepts: z.array(z.string().trim().min(2).max(200)).min(1).max(20),
 });
+
+const generationPhaseSchema = z.object({
+  status: z.enum(['PENDING', 'RUNNING', 'READY', 'FAILED', 'SKIPPED']),
+  error: z.string().optional(),
+});
+
+export const dayGenerationPhasesSchema = z.object({
+  learning: generationPhaseSchema,
+  assessment: generationPhaseSchema,
+});
+
+export type DayGenerationPhases = z.infer<typeof dayGenerationPhasesSchema>;
+
+export const publishedDayLearningSchema = lessonGenerationResultSchema.extend({
+  assessmentId: z.string().min(1),
+  material: dayMaterialSchema,
+  policy: dayLearningPolicySchema,
+});

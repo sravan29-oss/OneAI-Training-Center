@@ -47,7 +47,7 @@ export function DayLearningPage({ lesson, courses }: { lesson: Lesson; courses: 
   }, [openAssessment, quizId]);
 
   const course = courses.find(item => item.modules.some(module => module.lessons.some(day => day.id === lesson.id)));
-  const days = course?.modules.flatMap(module => module.lessons) ?? [];
+  const days = course?.modules.flatMap(module => module.lessons).sort((a, b) => a.day - b.day) ?? [];
   const next = days[days.findIndex(day => day.id === lesson.id) + 1];
 
   async function finishLearning() {

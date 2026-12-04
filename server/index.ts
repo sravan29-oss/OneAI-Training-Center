@@ -83,7 +83,7 @@ const handleError: express.ErrorRequestHandler = (error, req, res, next) => {
     console.error(JSON.stringify({
       event: 'api_error',
       method: req.method,
-      path: req.path,
+      path: req.path.replace(/^(\/api\/studio\/(?:view|download)\/)[^/]+/, '$1[redacted]'),
       status,
       category,
       role,

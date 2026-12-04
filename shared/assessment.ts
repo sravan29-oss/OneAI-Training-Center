@@ -222,6 +222,10 @@ export function normalizeDifficultyLabel(value: string): string {
 
 const placeholderRegex = /\b(lorem ipsum|todo|tbd|coming soon|placeholder|insert option|dummy question|sample answer here)\b/i;
 
+export function isPlaceholderQuestion(question: Pick<GeneratedQuestion, 'questionText' | 'explanation' | 'correctAnswer' | 'options'>) {
+  return [question.questionText, question.explanation, question.correctAnswer, ...question.options].some(text => placeholderRegex.test(text));
+}
+
 function stemTokens(text: string): Set<string> {
   return new Set(
     normalizeTextForMatch(text)
@@ -238,6 +242,10 @@ function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
   }
   const union = a.size + b.size - intersection;
   return union ? intersection / union : 0;
+}
+
+export function questionsAreDuplicates(a: string, b: string) {
+  return normalizeTextForMatch(a) === normalizeTextForMatch(b) || jaccardSimilarity(stemTokens(a), stemTokens(b)) >= 0.88;
 }
 
 export function isChoiceQuestionType(type: AssessmentQuestionType) {
@@ -294,12 +302,7 @@ export function validateGeneratedAssessment(
     const q = { ...envelope.questions[i] };
     const prefix = `Question ${i + 1}`;
 
-    if (
-      placeholderRegex.test(q.questionText)
-      || placeholderRegex.test(q.explanation)
-      || placeholderRegex.test(q.correctAnswer)
-      || q.options.some(opt => placeholderRegex.test(opt))
-    ) {
+    if (isPlaceholderQuestion(q)) {
       errors.push(`${prefix} contains placeholder text.`);
       continue;
     }

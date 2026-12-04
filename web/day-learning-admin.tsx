@@ -10,6 +10,7 @@ type DayRow = {
   day: number;
   title: string;
   visible: boolean;
+  canPublish: boolean;
   dayLearningMaterial: DayMaterial;
   files: { id: string; title: string; name: string; mime: string; published: boolean }[];
   processingJobs: {
@@ -17,7 +18,7 @@ type DayRow = {
     assessment?: { isPublished: boolean; preparedLesson: PreparedLesson };
   }[];
 };
-type Setup = { duration: number; dayLearningPolicy: DayLearningPolicy | null; existingLessons: number; days: DayRow[] };
+type Setup = { duration: number; dayLearningPolicy: DayLearningPolicy | null; existingLessons: number; days: DayRow[]; canPublish: boolean };
 type DraftDay = { title: string; material: DayMaterial; files: File[] };
 const blankDay = (): DraftDay => ({ title: '', material: dayMaterialSchema.parse({}), files: [] });
 const working = new Set(['PENDING', 'PROCESSING', 'EXTRACTING', 'GENERATING', 'VALIDATING']);
@@ -190,7 +191,7 @@ function DaySetupForm({ path, setup, admin }: { path: string; setup: Setup; admi
               setEditing(true);
               setPreview(await send<AdminAssessmentItem>('/studio/assessments/' + job.assessmentId, 'GET'));
             })}>Edit generated content</button>}
-            {job?.assessmentId && admin && day.visible && <button className="button secondary" disabled={busy} onClick={() => void run(async () => {
+            {job?.assessmentId && admin && day.visible && <button className="button secondary" disabled={busy || (!job.assessment?.isPublished && !day.canPublish)} onClick={() => void run(async () => {
               await send('/studio/assessments/' + job.assessmentId + (job.assessment?.isPublished ? '/unpublish' : '/publish'), 'POST');
             })}>{job.assessment?.isPublished ? 'Unpublish assessment' : 'Publish assessment'}</button>}
             {!working.has(job?.status ?? '') && <button className="button secondary" disabled={busy} onClick={() => void run(async () => {
@@ -199,7 +200,7 @@ function DaySetupForm({ path, setup, admin }: { path: string; setup: Setup; admi
           </div>
         </article>;
       })}
-      {admin && <button className="button primary" disabled={busy || setup.days.some(day => day.processingJobs[0]?.status !== 'READY')}
+      {admin && <button className="button primary" disabled={busy || !setup.canPublish}
         onClick={() => void run(async () => { await send(path + '/publish', 'POST'); }, 'Course and all configured days published.')}>Publish day-wise course</button>}
       <DayLearningStudents path={path} days={setup.days} />
     </section>}
@@ -223,7 +224,9 @@ function EditGeneratedContent({ assessment, onClose }: { assessment: AdminAssess
       setSaving(true);
       setError('');
       try {
-        await send('/studio/assessments/' + assessment.id, 'PATCH', { preparedLesson: lesson, questions });
+        await send('/studio/assessments/' + assessment.id, 'PATCH', {
+          preparedLesson: lesson, ...(!assessment.evidenceVerified && { questions }),
+        });
         void cache.invalidateQueries();
         onClose();
       } catch (failure) { setError((failure as Error).message); }
@@ -240,7 +243,8 @@ function EditGeneratedContent({ assessment, onClose }: { assessment: AdminAssess
             i === index ? { ...item, explanation: event.target.value } : item) })} /></label>
         </fieldset>)}
       </>}
-      {questions.map((question, index) => {
+      {assessment.evidenceVerified && <p>Regenerate the assessment to change evidence-validated questions.</p>}
+      {!assessment.evidenceVerified && questions.map((question, index) => {
         const update = (change: Partial<typeof question>) => setQuestions(items => items.map((item, i) => i === index ? { ...item, ...change } : item));
         return <fieldset className="stack" key={question.id}>
           <legend>Question {index + 1}</legend>

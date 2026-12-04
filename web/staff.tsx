@@ -6,7 +6,7 @@ import { download, formatDate, unlockText, useAction, useData, type AccessState,
 import { AccessDenied, Data, Empty, Feedback, Heading, Meter, PageNotFound, PasswordField, Status, formValues } from './ui';
 import { blankQuestion, QuizFields } from './staff-content';
 import { VisualCourseBuilder } from './course-builder';
-import { AdminAssessmentQuickGenerator, AutoAssessmentSettingsPanel } from './assessments-admin';
+import { AdminAssessmentQuickGenerator, AutoAssessmentSettingsPanel, LessonAutoAssessmentPanel } from './assessments-admin';
 import { CourseMaterialGenerator } from './course-material-generator';
 import { FacultyDoubtsPage } from './tutor-panel';
 
@@ -252,8 +252,9 @@ function ManageQuizzes({ courses, lessons, admin }: { courses: Course[]; lessons
   return <>
     <Heading title="Assessment management" description="Automatic AI-generated assessments from uploaded content, plus optional manual quiz controls." />
     <CourseMaterialGenerator courses={courses} admin={admin} />
+    <LessonAutoAssessmentPanel admin={admin} />
     {admin && <details className="card expandable spaced">
-      <summary>Existing lesson generation and assessment versions</summary>
+      <summary>Generate from existing lessons</summary>
       <AdminAssessmentQuickGenerator lessons={lessons} admin={admin} />
     </details>}
     <div className="spaced">

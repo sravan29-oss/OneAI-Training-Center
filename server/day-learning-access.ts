@@ -1,7 +1,7 @@
 import type { Prisma } from '@prisma/client';
-import { dayLearningPolicySchema, dayMaterialSchema, type DayMaterial } from '../shared/day-learning.js';
+import { dayLearningPolicySchema, dayMaterialSchema, publishedDayLearningSchema, type DayMaterial } from '../shared/day-learning.js';
 import { db, ensure } from './core.js';
-import { daySourceHash, daySourceSnapshot, dayVideoId, selectedDayMaterials } from './day-learning-sources.js';
+import { dayVideoId, selectedDayMaterials } from './day-learning-sources.js';
 
 export async function dayStudentFiles(tx: Prisma.TransactionClient, lessonId: string, material: DayMaterial) {
   const selected = material.sources?.length ? await selectedDayMaterials(tx, lessonId, material) : [];
@@ -22,16 +22,6 @@ export async function dayStudentFiles(tx: Prisma.TransactionClient, lessonId: st
   return [...unique.values()];
 }
 
-export async function currentDayAssessmentHash(lessonId: string, tx: Prisma.TransactionClient = db) {
-  const lesson = await tx.lesson.findUniqueOrThrow({ where: { id: lessonId },
-    select: { title: true, dayLearningMaterial: true, module: { select: { course: { select: { dayLearningPolicy: true } } } } },
-  });
-  if (!lesson.dayLearningMaterial) return null;
-  const policy = dayLearningPolicySchema.parse(lesson.module.course.dayLearningPolicy);
-  const material = dayMaterialSchema.parse(lesson.dayLearningMaterial);
-  return daySourceHash(lesson.title, policy, material, await daySourceSnapshot(tx, lessonId, material));
-}
-
 export async function requireDayLearningFinished(studentId: string, lessonId: string, tx: Prisma.TransactionClient = db) {
   const lesson = await tx.lesson.findUniqueOrThrow({ where: { id: lessonId }, select: { dayLearningMaterial: true } });
   if (!lesson.dayLearningMaterial) return;
@@ -45,11 +35,13 @@ export async function dayLearningState(studentId: string, lessonId: string, tx: 
     where: { id: lessonId },
     select: {
       dayLearningMaterial: true,
-      module: { select: { course: { select: { dayLearningPolicy: true } } } },
+      publishedDayLearning: true,
+      module: { select: { course: { select: { title: true, dayLearningPolicy: true } } } },
     },
   });
-  const policy = dayLearningPolicySchema.parse(lesson.module.course.dayLearningPolicy);
-  const material = dayMaterialSchema.parse(lesson.dayLearningMaterial);
+  const published = publishedDayLearningSchema.safeParse(lesson.publishedDayLearning).data;
+  const policy = published?.policy ?? dayLearningPolicySchema.parse(lesson.module.course.dayLearningPolicy);
+  const material = published?.material ?? dayMaterialSchema.parse(lesson.dayLearningMaterial);
   const where = { studentId, lessonId };
   const [record, readings, videoProgress, files] = await Promise.all([
     tx.dayLearningRecord.findUnique({ where: { studentId_lessonId: where } }),
@@ -71,7 +63,7 @@ export async function dayLearningState(studentId: string, lessonId: string, tx: 
     return { ...video, percent, watchedSeconds: progress?.watchedSeconds ?? 0, required: policy.videoMinPercent };
   });
   return {
-    policy, record, pdfs, videos, files: files.filter(file => !file.url),
+    policy, published, record, pdfs, videos, files: files.filter(file => !file.url), courseTitle: lesson.module.course.title,
     materialsReady: pdfs.every(pdf => pdf.viewed >= pdf.required) && videos.every(video => video.percent >= video.required),
   };
 }

@@ -8,6 +8,9 @@ export type ExtractionBlock = {
   reference: string;
   heading?: string;
   text: string;
+  documentId?: string;
+  blockId?: string;
+  page?: number;
 };
 
 export type ExtractedContent = {
@@ -327,11 +330,11 @@ export async function extractPdfDetails(
     for (const page of parsed.pages ?? []) {
       const pageText = (page.text ?? '').replace(/\s+\n/g, '\n').trim();
       if (pageText) {
-        blocks.push({ reference: `${title} · Page ${page.num}`, text: pageText });
+        blocks.push({ reference: `${title} · Page ${page.num}`, text: pageText, page: page.num });
       }
     }
-    if (!blocks.length && parsed.text?.trim()) {
-      blocks.push({ reference: `${title} · Page 1`, text: parsed.text.trim() });
+    if (!blocks.length && pageCount === 1 && parsed.text?.trim()) {
+      blocks.push({ reference: `${title} · Page 1`, text: parsed.text.trim(), page: 1 });
     }
   } catch (err) {
     return finalizeResult({
@@ -372,10 +375,11 @@ export async function extractPdfDetails(
 
   if (ocrResult) {
     const ocrBlocks: ExtractionBlock[] = (ocrResult.pages ?? [])
-      .filter(p => p.text.trim().length > 0)
+      .filter(p => p.text.trim().length > 0 && Number.isInteger(p.page) && p.page > 0 && (!pageCount || p.page <= pageCount))
       .map(p => ({
         reference: `${title} · Page ${p.page}${p.heading ? ` (${p.heading})` : ''}`,
         heading: p.heading,
+        page: p.page,
         text: p.text.trim(),
       }));
     const text = ocrBlocks.length

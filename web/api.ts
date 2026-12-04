@@ -232,6 +232,7 @@ export type ContentProcessingJobItem = {
 };
 export type AdminAssessmentItem = {
   preparedLesson?: import('../shared/day-learning').PreparedLesson;
+  evidenceVerified?: boolean;
   id: string;
   courseId?: string | null;
   moduleId?: string | null;

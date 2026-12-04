@@ -4,12 +4,33 @@ import { dayMaterialSchema } from '../shared/day-learning.js';
 import type { DayLearningPolicy, DayMaterial } from '../shared/day-learning.js';
 import { countWords, detectLanguageHint, extractMaterialByMime, extractYouTubeTranscript, sha256Hex, type ExtractedContent, type ExtractionBlock } from './content-extractor.js';
 import { readStoredFile } from './teaching-storage.js';
+import { normalizeEvidenceText } from './assessment-evidence.js';
 
 export const daySourceKind = 'DAY_MATERIALS';
 const fileSource = z.object({ kind: z.enum(['FILE', 'RESOURCE']), id: z.string(), title: z.string(), digest: z.string(), mime: z.string() });
 const videoSource = z.object({ kind: z.literal('VIDEO'), id: z.string(), title: z.string(), url: z.string(), transcript: z.string() });
 export const daySourcesSchema = z.array(z.discriminatedUnion('kind', [fileSource, videoSource])).min(1);
 export type DaySources = z.infer<typeof daySourcesSchema>;
+
+const cachedBlocksSchema = z.array(z.object({
+  reference: z.string(), text: z.string(), heading: z.string().optional(), page: z.number().int().positive().optional(),
+  documentId: z.string(), blockId: z.string(),
+})).min(1);
+
+const extractionKey = (source: DaySources[number]) => sha256Hex(JSON.stringify([
+  1, source.kind, source.id, source.title, ...(source.kind === 'VIDEO' ? [source.url, source.transcript] : [source.digest, source.mime]),
+]));
+
+export async function readDaySourceExtractions(tx: Prisma.TransactionClient, lessonId: string, sources: DaySources) {
+  const keys = new Map(sources.map(source => [source.id, extractionKey(source)]));
+  const rows = await tx.daySourceExtraction.findMany({ where: { lessonId, sourceId: { in: [...keys.keys()] } } });
+  return new Map(rows.flatMap(row => {
+    if (row.sourceKey !== keys.get(row.sourceId)) return [];
+    const parsed = cachedBlocksSchema.safeParse(row.blocks);
+    if (!parsed.success || parsed.data.some(block => block.documentId !== row.sourceId)) return [];
+    return [[row.sourceId, { blocks: parsed.data, hasCodeSignals: row.hasCodeSignals }] as const];
+  }));
+}
 
 export function dayVideoId(url: string) {
   return 'video:' + sha256Hex(url).slice(0, 32);
@@ -80,7 +101,8 @@ export async function daySourceSnapshot(tx: Prisma.TransactionClient, lessonId: 
 }
 
 export async function extractDaySources(
-  tx: Prisma.TransactionClient, sources: DaySources, title: string,
+  tx: Prisma.TransactionClient, sources: DaySources, title: string, lessonId: string,
+  cached: Awaited<ReturnType<typeof readDaySourceExtractions>>,
   onSource?: (id: string, status: 'EXTRACTING' | 'EXTRACTED' | 'FAILED', error?: string) => Promise<void>,
 ): Promise<ExtractedContent> {
   const included: ExtractionBlock[][] = [];
@@ -88,6 +110,13 @@ export async function extractDaySources(
   let awaitingTranscript = false;
   let hasCodeSignals = false;
   for (const source of sources) {
+    const prior = cached.get(source.id);
+    if (prior) {
+      included.push(prior.blocks);
+      hasCodeSignals ||= prior.hasCodeSignals;
+      await onSource?.(source.id, 'EXTRACTED');
+      continue;
+    }
     await onSource?.(source.id, 'EXTRACTING');
     let result: ExtractedContent;
     if (source.kind === 'VIDEO') {
@@ -122,25 +151,40 @@ export async function extractDaySources(
         await tx.teachingFile.updateMany({ where: { id: file.id, objectKey: file.objectKey }, data: { pageCount: result.pageCount } });
       }
     }
-    if (!result.ok) {
+    const readableBlocks = result.blocks.flatMap((block, index) => {
+      const text = normalizeEvidenceText(block.text);
+      return text && (source.kind === 'VIDEO' || source.mime !== 'application/pdf' || block.page)
+        ? [{ ...block, text, documentId: source.id, blockId: sha256Hex(`${source.id}:${index + 1}`).slice(0, 24) }]
+        : [];
+    });
+    if (!result.ok || !readableBlocks.length) {
       await onSource?.(source.id, 'FAILED', result.errorMessage || 'No readable content.');
       limitations.push(source.title + ' — ' + (result.errorMessage || 'No readable source content.'));
       awaitingTranscript ||= Boolean(result.awaitingTranscript);
       continue;
     }
-    await onSource?.(source.id, 'EXTRACTED');
     hasCodeSignals ||= result.hasCodeSignals;
     const sourceLabel = source.id + ' · ' + source.title.slice(0, 100);
-    included.push(result.blocks.filter(block => block.text.trim()).map((block, index) => ({
+    const blocks = readableBlocks.map((block, index) => ({
       ...block,
-      reference: `${sourceLabel} · ${block.reference.slice(0, 100)} [${index + 1}]`,
-    })));
+      reference: `${sourceLabel} · ${block.page ? 'Page ' + block.page : block.reference.slice(0, 100)} [${index + 1}]`,
+    }));
+    const snapshot = { sourceKey: extractionKey(source), blocks, hasCodeSignals: result.hasCodeSignals };
+    await tx.daySourceExtraction.upsert({
+      where: { lessonId_sourceId: { lessonId, sourceId: source.id } },
+      create: { lessonId, sourceId: source.id, ...snapshot },
+      update: snapshot,
+    });
+    included.push(blocks);
+    await onSource?.(source.id, 'EXTRACTED');
   }
   const sourceBudget = Math.floor(36_000 / Math.max(1, included.length));
   const blocks = included.flatMap(sourceBlocks => {
+    const chosen = sourceBlocks.slice(0, Math.max(1, Math.floor(60 / included.length)));
     let remaining = sourceBudget;
-    return sourceBlocks.slice(0, Math.max(1, Math.floor(60 / included.length))).flatMap(block => {
-      const text = block.text.slice(0, remaining);
+    return chosen.flatMap((block, index) => {
+      const limit = Math.floor(remaining / (chosen.length - index));
+      const text = block.text.length <= limit ? block.text : block.text.slice(0, limit).replace(/\S+$/, '').trimEnd();
       remaining -= text.length;
       return text.trim() ? [{ ...block, text }] : [];
     });

@@ -12,12 +12,12 @@ import { readStoredFile } from './teaching-storage.js';
 import { extractLessonTextDetails, extractMaterialByMime, extractYouTubeTranscript, sha256Hex, type ExtractedContent } from './content-extractor.js';
 import { sectionsSchema } from '../shared/studio.js';
 import { generatePreparedDayLesson, generateValidatedAssessment } from './assessment-ai.js';
-import { dayLearningPolicySchema, dayMaterialSchema, materialGenerationOptions, type MaterialGenerationOptions } from '../shared/day-learning.js';
-import { daySourceHash, daySourceKind, daySourceSnapshot, daySourcesSchema, extractDaySources } from './day-learning-sources.js';
+import { dayLearningPolicySchema, dayMaterialSchema, lessonGenerationResultSchema, materialGenerationOptions, type DayGenerationPhases, type MaterialGenerationOptions } from '../shared/day-learning.js';
+import { daySourceHash, daySourceKind, daySourceSnapshot, daySourcesSchema, extractDaySources, readDaySourceExtractions } from './day-learning-sources.js';
 
 export async function enqueueDayLearning(
   lessonId: string, triggeredById?: string | null, force = false,
-  options?: MaterialGenerationOptions & { automatic?: boolean },
+  options?: MaterialGenerationOptions & { automatic?: boolean; resumeFailed?: boolean },
 ) {
   const target = await db.lesson.findUnique({ where: { id: lessonId }, select: { dayLearningMaterial: true } });
   if (!target?.dayLearningMaterial) return undefined;
@@ -44,9 +44,23 @@ export async function enqueueDayLearning(
       const old = materialGenerationOptions.parse(snapshot?.generation ?? {});
       return old.output === generation.output && old.language === generation.language;
     });
-    if (!force && latest && latest.status !== 'CANCELLED' &&
-      (latest.status !== 'READY' || latest.assessmentId || latest.generationResult)) {
+    if (options?.resumeFailed && latest && ['PENDING', 'PROCESSING', 'EXTRACTING', 'GENERATING', 'VALIDATING', 'READY'].includes(latest.status)) {
       return { skipped: false, deduplicated: true, job: latest, existingAssessmentId: latest.assessmentId ?? undefined };
+    }
+    if (options?.resumeFailed && latest && ['FAILED', 'AWAITING_TRANSCRIPT', 'CANCELLED'].includes(latest.status)) {
+      const job = await tx.contentProcessingJob.update({ where: { id: latest.id }, data: {
+        status: 'PENDING', progress: 5, retryCount: 0, nextRetryAt: null, lockedAt: null, completedAt: null,
+        errorMessage: null, stageMessage: 'Retrying unfinished generation steps.',
+      } });
+      return { skipped: false, deduplicated: false, job };
+    }
+    if (!force && latest && latest.status !== 'CANCELLED') {
+      const hasLesson = generation.output === 'ASSESSMENT' || lessonGenerationResultSchema.safeParse(latest.generationResult).success;
+      const verifiedQuestions = latest.assessmentId && await tx.questionSourceEvidence.count({ where: { question: { quizId: latest.assessmentId } } });
+      const hasAssessment = generation.output === 'LEARNING' || verifiedQuestions === policy.questionCount;
+      if (latest.status !== 'READY' || hasLesson && hasAssessment) {
+        return { skipped: false, deduplicated: true, job: latest, existingAssessmentId: latest.assessmentId ?? undefined };
+      }
     }
     await tx.contentProcessingJob.updateMany({
       where: { lessonId, sourceKind: daySourceKind, status: { in: ['PENDING', 'PROCESSING', 'EXTRACTING', 'GENERATING', 'VALIDATING'] },
@@ -54,12 +68,13 @@ export async function enqueueDayLearning(
       data: { status: 'CANCELLED', completedAt: new Date(), lockedAt: null, stageMessage: 'Superseded by updated day materials or settings.' },
     });
     if (!sources.length) return { skipped: true, deduplicated: false, job: null };
+    const extractions = await readDaySourceExtractions(tx, lessonId, sources);
     const job = await tx.contentProcessingJob.create({ data: {
       courseId: lesson.module.courseId, moduleId: lesson.moduleId, lessonId,
       sourceKind: daySourceKind, sourceName: `Day ${lesson.day} · ${lesson.title}`, sourceHash,
       triggeredById, progress: 5, stageMessage: 'Day materials queued for lesson and assessment generation.',
-      configSnapshot: { dayPolicy: policy, material, sources, generation, publishMode: options || material.generationKey ? 'ADMIN_REVIEW' : config.publishMode },
-      sourceProgress: sources.map(source => ({ id: source.id, name: source.title, status: 'UPLOADED' })),
+      configSnapshot: { dayPolicy: policy, material, sources, generation, publishMode: 'ADMIN_REVIEW' },
+      sourceProgress: sources.map(source => ({ id: source.id, name: source.title, status: extractions.has(source.id) ? 'EXTRACTED' : 'UPLOADED' })),
     } });
     return { skipped: false, deduplicated: false, job };
   });
@@ -477,8 +492,11 @@ export async function processJobById(
     const daySources = dayPolicy ? daySourcesSchema.parse(snapshot.sources) : null;
     const dayMaterial = dayPolicy ? dayMaterialSchema.parse(snapshot.material) : undefined;
     const generation = materialGenerationOptions.parse(snapshot.generation ?? {});
-    const sourceProgress = daySources?.map(source => ({ id: source.id, name: source.title, status: 'UPLOADED', error: '' })) ?? [];
-    const extracted = daySources ? await extractDaySources(db, daySources, job.lesson.title, async (id, status, error) => {
+    const cached = daySources ? await readDaySourceExtractions(db, job.lessonId, daySources) : new Map();
+    const sourceProgress = daySources?.map(source => ({
+      id: source.id, name: source.title, status: cached.has(source.id) ? 'EXTRACTED' : 'UPLOADED', error: '',
+    })) ?? [];
+    const extracted = daySources ? await extractDaySources(db, daySources, job.lesson.title, job.lessonId, cached, async (id, status, error) => {
       const source = sourceProgress.find(item => item.id === id);
       if (source) Object.assign(source, { status, error: error ?? '' });
       const completed = sourceProgress.filter(item => item.status === 'EXTRACTED' || item.status === 'FAILED').length;
@@ -545,18 +563,50 @@ export async function processJobById(
       extracted,
       policy,
       dayQuestionCount: dayPolicy?.questionCount,
-      assessmentOnly: generation.output === 'ASSESSMENT',
+      assessmentOnly: Boolean(dayPolicy),
       avoidQuestions: siblingQuestions.map(question => question.text),
       lessonGuidance: dayMaterial && { description: dayMaterial.description, objectives: dayMaterial.objectives, topics: dayMaterial.topics },
       retryDelayMs: options?.retryDelayMs,
       timeoutMs: options?.timeoutMs,
+      onEvidenceReview: async () => {
+        await updateJob({ status: 'VALIDATING', progress: 80, stageMessage: 'Checking questions and exact source quotes.' });
+      },
     };
-    const aiResult = generation.output === 'LEARNING'
-      ? await generatePreparedDayLesson(input)
-      : await generateValidatedAssessment(input);
+    const wantsLearning = dayPolicy && generation.output !== 'ASSESSMENT';
+    const wantsAssessment = !dayPolicy || generation.output !== 'LEARNING';
+    let learned = wantsLearning ? lessonGenerationResultSchema.safeParse(job.generationResult).data : undefined;
+    const phases: DayGenerationPhases = {
+      learning: { status: !wantsLearning ? 'SKIPPED' : learned ? 'READY' : 'PENDING' },
+      assessment: { status: !wantsAssessment ? 'SKIPPED' : job.assessmentId ? 'READY' : 'PENDING' },
+    };
+    const failures: { errorMessage: string; retryable: boolean }[] = [];
+    if (wantsLearning && !learned) {
+      phases.learning.status = 'RUNNING';
+      if (!(await updateJob({ generationPhases: phases, stageMessage: 'Preparing the lesson from selected materials.' })).count) return true;
+      const result = await generatePreparedDayLesson(input);
+      if (result.ok) {
+        learned = result.prepared;
+        phases.learning = { status: 'READY' };
+      } else {
+        failures.push(result);
+        phases.learning = { status: 'FAILED', error: result.errorMessage };
+      }
+      if (!(await updateJob({ generationResult: learned, generationPhases: phases })).count) return true;
+    }
 
-    if (!aiResult.ok) {
-      if (aiResult.retryable && job.retryCount < job.maxRetries) {
+    const needsAssessment = wantsAssessment && (!dayPolicy || !job.assessmentId);
+    if (dayPolicy && needsAssessment) {
+      phases.assessment.status = 'RUNNING';
+      if (!(await updateJob({ generationPhases: phases, stageMessage: 'Generating the source-grounded assessment.' })).count) return true;
+    }
+    const aiResult = needsAssessment ? await generateValidatedAssessment(input) : null;
+    if (aiResult && !aiResult.ok) {
+      failures.push(aiResult);
+      phases.assessment = { status: 'FAILED', error: aiResult.errorMessage };
+    }
+    const errorMessage = failures.map(result => result.errorMessage).join(' ');
+    const finishFailedGeneration = async () => {
+      if (failures.some(result => result.retryable) && job.retryCount < job.maxRetries) {
         const delayMs = options?.retryDelayMs ? options.retryDelayMs : Math.min(60_000, 5_000 * (2 ** job.retryCount));
         await updateJob({
             status: 'PENDING',
@@ -565,19 +615,24 @@ export async function processJobById(
             lockedAt: null,
             progress: 20,
             stageMessage: `Retrying generation (${job.retryCount + 1}/${job.maxRetries})…`,
-            errorMessage: aiResult.errorMessage,
+            errorMessage,
+            generationPhases: dayPolicy ? phases : undefined,
         });
       } else {
         await updateJob({
             status: 'FAILED',
             progress: 100,
-            stageMessage: 'Assessment generation failed',
-            errorMessage: aiResult.errorMessage,
+            stageMessage: dayPolicy ? 'Generation needs attention. Completed steps are saved.' : 'Assessment generation failed',
+            errorMessage,
+            generationPhases: dayPolicy ? phases : undefined,
             lockedAt: null,
             completedAt: new Date(),
             durationMs: Date.now() - jobStart,
         });
       }
+    };
+    if (aiResult && !aiResult.ok || !aiResult && failures.length) {
+      await finishFailedGeneration();
       return true;
     }
 
@@ -591,7 +646,7 @@ export async function processJobById(
           ? 'AI_TEXT'
           : 'AI_FILE';
 
-    const shouldAutoPublish = publishMode === 'AUTO_PUBLISH';
+    const shouldAutoPublish = !dayPolicy && publishMode === 'AUTO_PUBLISH';
     await db.$transaction(async tx => {
       await tx.$queryRaw`SELECT id FROM "Lesson" WHERE id = ${job.lessonId} FOR UPDATE`;
       const retained = await tx.contentProcessingJob.updateMany({ where: active, data: { lockedAt: new Date() } });
@@ -615,10 +670,19 @@ export async function processJobById(
         status: 'READY', progress: 100, errorMessage: null, lockedAt: null,
         completedAt: new Date(), durationMs: Date.now() - jobStart,
       };
-      if ('prepared' in aiResult) {
+      const preparedLesson = learned && dayMaterial && { ...learned.lesson, material: {
+        description: dayMaterial.description, objectives: dayMaterial.objectives,
+        topics: dayMaterial.topics, minutes: dayMaterial.minutes, videos: dayMaterial.videos.map(({ url }) => ({ url })),
+      } };
+      if (!aiResult) {
+        if (preparedLesson && job.assessmentId) {
+          await tx.quiz.updateMany({ where: { id: job.assessmentId, lessonId: job.lessonId, isPublished: false, archivedAt: null }, data: {
+            preparedLesson, learningObjectives: learned!.learningObjectives, keyConcepts: learned!.keyConcepts,
+          } });
+        }
         await tx.contentProcessingJob.update({ where: { id: job.id }, data: {
-          ...completeJob, generationResult: aiResult.prepared,
-          stageMessage: 'Learning content validated and ready for review.',
+          ...completeJob, generationResult: learned, generationPhases: phases,
+          stageMessage: job.assessmentId ? 'Lesson and assessment validated and ready for review.' : 'Learning content validated and ready for review.',
         } });
         return;
       }
@@ -660,11 +724,7 @@ export async function processJobById(
           versionGroupId,
           sourceHash: job.sourceHash,
           sourceContentId: job.contentId,
-          preparedLesson: aiResult.lesson && dayMaterial && { ...aiResult.lesson, material: {
-            description: dayMaterial.description, objectives: dayMaterial.objectives,
-            topics: dayMaterial.topics, minutes: dayMaterial.minutes,
-            videos: dayMaterial.videos.map(({ url }) => ({ url })),
-          } },
+          preparedLesson,
           sourceManifest: daySources?.map(source => source.kind === 'VIDEO'
             ? { id: source.id, kind: source.kind, title: source.title, url: source.url }
             : source),
@@ -675,12 +735,13 @@ export async function processJobById(
             ...extracted.limitations,
             ...aiResult.warnings,
           ].filter(Boolean).join(' | ').slice(0, 1500),
-          learningObjectives: aiResult.assessment.learningObjectives,
-          keyConcepts: aiResult.assessment.keyConcepts,
+          learningObjectives: learned?.learningObjectives ?? aiResult.assessment.learningObjectives,
+          keyConcepts: learned?.keyConcepts ?? aiResult.assessment.keyConcepts,
           questions: {
             create: questions.map((q, index) => {
               const hasChoices = isChoiceQuestionType(q.questionType) && q.options.length >= 2;
               const correctIndex = q.correctIndex ?? 0;
+              const sourceEvidence = aiResult.evidence?.[index];
               return {
                 position: index + 1,
                 revision: nextVersion,
@@ -689,6 +750,7 @@ export async function processJobById(
                 marks: q.marks,
                 topic: q.topic,
                 sourceReference: q.sourceReference,
+                sourceEvidence: sourceEvidence && { create: sourceEvidence },
                 text: q.questionText,
                 explanation: q.explanation,
                 correctAnswerText: q.questionType === 'FILL_BLANK' && q.acceptedAnswers?.length
@@ -718,18 +780,19 @@ export async function processJobById(
         }
       }
 
+      phases.assessment = { status: 'READY' };
       await tx.contentProcessingJob.update({ where: { id: job.id }, data: {
-        ...completeJob,
-        generationResult: aiResult.lesson && {
-          lesson: aiResult.lesson, learningObjectives: aiResult.assessment.learningObjectives, keyConcepts: aiResult.assessment.keyConcepts,
-        },
+        ...(failures.length ? {} : completeJob),
+        generationResult: learned,
+        generationPhases: dayPolicy ? phases : undefined,
         assessmentId: assessment.id,
         stageMessage: shouldAutoPublish
           ? `Assessment v${assessment.revision} ready and published.`
-          : `Assessment v${assessment.revision} ready for admin review.`,
+          : learned ? 'Lesson and assessment validated and ready for review.' : `Assessment v${assessment.revision} ready for admin review.`,
         limitations: [...extracted.limitations, ...aiResult.warnings],
       } });
     });
+    if (failures.length) await finishFailedGeneration();
     return true;
   } catch (err) {
     const safeMsg = err instanceof Error ? err.message.slice(0, 500) : 'Unexpected processing failure';

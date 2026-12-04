@@ -474,6 +474,10 @@ staff.patch('/quizzes/:id', route(async (req, res) => {
     ensure(quiz, 404, 'Quiz unavailable');
     ensure(!quiz._count.attempts || (data.passPercent === undefined && data.durationSeconds === undefined), 409, 'Scoring and duration are locked once attempts exist');
     if (!questions) return tx.quiz.update({ where: { id: quiz.id }, data });
+    if (quiz.generationSource === 'AI_DAY') {
+      const verified = await tx.questionSourceEvidence.count({ where: { question: { quizId: quiz.id, revision: quiz.revision } } });
+      ensure(!verified, 409, 'Regenerate the assessment to change its evidence-validated questions.');
+    }
     const revision = quiz.revision + 1;
     if (!quiz._count.attempts) await tx.question.deleteMany({ where: { quizId: quiz.id } });
     return tx.quiz.update({ where: { id: quiz.id }, data: { ...data, revision, questions: { create: quizQuestions(questions, revision) } } });

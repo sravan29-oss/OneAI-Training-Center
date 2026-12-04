@@ -237,6 +237,12 @@ test('admin uploads course PDFs without lessons and publishes a generated plan f
       return jobs.map(job => job.status);
     }, { timeout: 150000, intervals: [1000, 2000] }).toEqual(['READY', 'READY']);
     await expect(page.getByRole('button', { name: 'Preview assessment' })).toHaveCount(2);
+    await expect(page.getByText('Generated and validated 2 days.')).toBeVisible();
+    await expect(page.getByText('Learning content · Ready for review', { exact: true })).toHaveCount(2);
+    await expect(page.getByText('Assessment · Ready for review', { exact: true })).toHaveCount(2);
+    await expect(page.getByText('Preview generated learning content', { exact: true })).toHaveCount(2);
+    await page.getByText('Preview generated learning content', { exact: true }).first().click();
+    await expect(page.getByRole('heading', { level: 5 }).first()).toBeVisible();
     await page.getByRole('button', { name: 'Preview assessment' }).first().click();
     await expect(page.getByRole('heading', { name: 'Generated lesson' })).toBeVisible();
     await page.getByRole('button', { name: 'Close preview' }).click();
@@ -248,20 +254,45 @@ test('admin uploads course PDFs without lessons and publishes a generated plan f
     await page.goto('/app/lessons/' + days[1].id);
     await expect(page.getByText(/Complete Day 1.*first/)).toBeVisible();
     await page.goto('/app/lessons/' + days[0].id);
+    await expect(page.getByRole('heading', { name: 'Learning objectives' })).toBeVisible();
     await expect(page.getByText('1 of 1 required pages viewed')).toBeVisible({ timeout: 25000 });
     await page.getByRole('button', { name: 'Finish Learning' }).click();
     await expect(page.getByRole('button', { name: 'Start Assessment' })).toBeVisible();
     const quiz = await db.quiz.findFirstOrThrow({
       where: { lessonId: days[0].id, isPublished: true }, include: { questions: { orderBy: { position: 'asc' }, include: { options: true } } },
     });
-    await page.getByRole('button', { name: 'Start Assessment' }).click();
-    for (const [index, question] of quiz.questions.entries()) {
-      if (index) await page.getByRole('button', { name: 'Next question' }).click();
-      await page.getByRole('radio', { name: question.options.find(option => option.correct)!.text, exact: true }).check();
+    async function submit(correct: boolean) {
+      await page.getByRole('button', { name: correct ? 'Retake Assessment' : 'Start Assessment' }).click();
+      for (const [index, question] of quiz.questions.entries()) {
+        if (index) await page.getByRole('button', { name: 'Next question' }).click();
+        await page.getByRole('radio', { name: question.options.find(option => option.correct === correct)!.text, exact: true }).check();
+      }
+      await page.getByRole('button', { name: 'Submit quiz' }).click();
+      await page.getByRole('button', { name: 'Confirm & submit quiz' }).click();
     }
-    await page.getByRole('button', { name: 'Submit quiz' }).click();
-    await page.getByRole('button', { name: 'Confirm & submit quiz' }).click();
+    await submit(false);
+    await expect(page.getByRole('button', { name: 'Retake Assessment' })).toBeVisible();
+    await page.goto('/app/lessons/' + days[1].id);
+    await expect(page.getByText(/Complete Day 1.*first/)).toBeVisible();
+    await page.goto('/app/lessons/' + days[0].id);
+    await submit(true);
     await expect(page.getByRole('link', { name: 'Continue to Day 2' })).toBeVisible();
+    await page.getByRole('button', { name: 'Sign out' }).click();
+    await login(page, 'student', student.email, password);
+    await page.goto('/app/lessons/' + days[0].id);
+    await expect(page.getByRole('heading', { name: 'Day completed' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Continue to Day 2' })).toBeVisible();
+    await page.getByRole('button', { name: 'Sign out' }).click();
+    await login(page, 'admin', admin.email, password);
+    await page.goto('/app/assessments');
+    const assessmentCard = page.getByRole('article')
+      .filter({ has: page.getByRole('button', { name: 'Preview questions' }) })
+      .filter({ has: page.getByText(quiz.title, { exact: true }) })
+      .filter({ hasText: 'Day 1 · ' + days[0].title });
+    await expect(assessmentCard.getByText('Published', { exact: true })).toBeVisible();
+    await expect(assessmentCard.getByText(/2 student attempt/)).toBeVisible();
+    await assessmentCard.getByRole('button', { name: 'Preview questions' }).click();
+    await expect(page.getByRole('heading', { name: 'Generated lesson' })).toBeVisible();
   } finally {
     const users = await db.user.findMany({ where: { email: { startsWith: prefix } }, select: { id: true } });
     await db.auditLog.deleteMany({ where: { actorId: { in: users.map(user => user.id) } } });
@@ -275,6 +306,73 @@ test('admin uploads course PDFs without lessons and publishes a generated plan f
         }
       }
     }
+    await db.$disconnect();
+  }
+});
+
+test('material generation panel follows failed and retried jobs and gates publishing', async ({ page }) => {
+  test.skip(process.env.DAY_LEARNING_LIVE_BROWSER !== '1', 'Requires an isolated browser test database.');
+  const db = new PrismaClient({ adapter: new PrismaPg({ connectionString: process.env.DATABASE_URL }) });
+  const suffix = randomBytes(6).toString('hex');
+  const password = randomBytes(16).toString('hex');
+  const admin = await db.user.create({ data: {
+    name: 'Evidence Status Admin', email: `evidence-status-${suffix}@example.invalid`,
+    passwordHash: await bcrypt.hash(password, 10), roleName: 'ADMIN',
+  } });
+  const course = await db.course.create({ data: {
+    title: 'Source evidence status fixture', slug: 'evidence-status-' + suffix, description: 'Synthetic generation statuses.',
+    duration: 1, createdById: admin.id,
+  } });
+  let jobId = '';
+  let status = '';
+  const materialPath = '**/studio/courses/' + course.id + '/material-generation';
+  await page.route(materialPath, async route => {
+    if (route.request().method() === 'POST') {
+      jobId = 'first-job';
+      status = 'PENDING';
+      await route.fulfill({ status: 202, json: [{ jobId }] });
+      return;
+    }
+    await route.fulfill({ json: {
+      canPublish: status === 'READY', course: { title: course.title, modules: [] },
+      sources: [{ id: 'pdf', name: 'Software Development.pdf', mime: 'application/pdf', published: true }],
+      jobs: !jobId ? [] : [{
+        id: jobId, lessonId: 'lesson', day: 1, title: 'Source evidence', output: 'BOTH',
+        status, progress: status === 'PENDING' ? 5 : 100,
+        errorMessage: status === 'FAILED' ? 'Question 2: The evidence quote must appear in the cited source block.' : null,
+        sourceProgress: [{ id: 'pdf', name: 'Software Development.pdf', status: 'EXTRACTED' }],
+        assessmentId: status === 'READY' ? 'ready-quiz' : null,
+      }],
+    } });
+  });
+  await page.route('**/studio/material-generation/jobs/first-job/retry', async route => {
+    jobId = 'retry-job';
+    status = 'VALIDATING';
+    await route.fulfill({ status: 202, json: { id: jobId } });
+  });
+  try {
+    await login(page, 'admin', admin.email, password);
+    await page.goto('/app/assessments');
+    await page.getByRole('combobox', { name: 'Course', exact: true }).selectOption(course.id);
+    await page.getByRole('button', { name: 'Generate Both', exact: true }).click();
+    await expect(page.getByText('Generation in progress for 1 day.')).toBeVisible();
+    status = 'FAILED';
+    await expect(page.getByText(/Generation failed for 1 day/)).toBeVisible();
+    await expect(page.getByText('Generation in progress for 1 day.')).toHaveCount(0);
+    await expect(page.getByText(/Question 2: The evidence quote/)).toBeVisible();
+    await expect(page.getByText('Software Development.pdf · Extracted', { exact: true })).toBeVisible();
+    const publish = page.getByRole('button', { name: 'Publish generated course plan' });
+    await expect(publish).toBeDisabled();
+    await page.getByRole('button', { name: 'Retry processing' }).click();
+    await expect(page.getByText('Generation in progress for 1 day.')).toBeVisible();
+    status = 'READY';
+    await expect(page.getByText('Generated and validated 1 day.')).toBeVisible();
+    await expect(page.getByText(/Generation failed for 1 day/)).toHaveCount(0);
+    await expect(publish).toBeEnabled();
+  } finally {
+    await db.auditLog.deleteMany({ where: { actorId: admin.id } });
+    await db.course.delete({ where: { id: course.id } });
+    await db.user.delete({ where: { id: admin.id } });
     await db.$disconnect();
   }
 });

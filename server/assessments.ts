@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import type { Prisma } from '@prisma/client';
-import { preparedLessonSchema } from '../shared/day-learning.js';
+import { materialGenerationOptions, preparedLessonSchema, publishedDayLearningSchema } from '../shared/day-learning.js';
 import { z } from 'zod';
 import {
   assessmentDifficulties,
@@ -18,6 +18,7 @@ import { readStoredFile } from './teaching-storage.js';
 import { enqueueDayLearning, enqueueLessonAssessmentJob, getAutoAssessmentConfig, kickAssessmentWorker, processJobById } from './assessment-jobs.js';
 import { sectionCategory, sectionsSchema } from '../shared/studio.js';
 import { finishPath } from './studio-access.js';
+import { daySourceKind } from './day-learning-sources.js';
 
 export const assessmentsRouter = Router();
 assessmentsRouter.use(verifyLogin);
@@ -31,17 +32,19 @@ const adminAssessmentInclude = {
   _count: { select: { attempts: true } },
   questions: {
     orderBy: { position: 'asc' as const },
-    include: { options: { orderBy: { position: 'asc' as const } } },
+    include: { options: { orderBy: { position: 'asc' as const } }, sourceEvidence: { select: { questionId: true } } },
   },
 } as const;
 
 function serializeAdminAssessment<T extends {
   revision: number;
-  questions: { revision: number; options: unknown[] }[];
+  questions: { revision: number; options: unknown[]; sourceEvidence: { questionId: string } | null }[];
 }>(quiz: T) {
+  const active = quiz.questions.filter(q => q.revision === quiz.revision);
   return {
     ...quiz,
-    questions: quiz.questions.filter(q => q.revision === quiz.revision),
+    evidenceVerified: active.length >= 2 && active.every(question => question.sourceEvidence),
+    questions: active.map(({ sourceEvidence, ...question }) => question),
   };
 }
 
@@ -58,10 +61,9 @@ assessmentsRouter.get('/assessments', staff, route(async (req, res) => {
   const items = await db.quiz.findMany({
     where: {
       ...(query.lessonId ? { lessonId: query.lessonId } : {}),
-      ...(query.courseId ? { courseId: query.courseId } : {}),
       ...(query.published !== undefined ? { isPublished: query.published === 'true' } : {}),
       ...(query.includeArchived === 'true' ? {} : { archivedAt: null }),
-      lesson: { module: { course: courseScope(user) } },
+      lesson: { module: { ...(query.courseId && { courseId: query.courseId }), course: courseScope(user) } },
     },
     include: adminAssessmentInclude,
     orderBy: [{ updatedAt: 'desc' }, { revision: 'desc' }],
@@ -310,6 +312,16 @@ assessmentsRouter.post('/assessment-jobs/:jobId/retry', admin, route(async (req,
     409,
     'Only failed, cancelled, or awaiting-transcript jobs can be retried.',
   );
+  if (job.sourceKind === daySourceKind) {
+    const options = materialGenerationOptions.parse((job.configSnapshot as { generation?: unknown })?.generation ?? {});
+    const result = await enqueueDayLearning(job.lessonId, user.id, true, { ...options, resumeFailed: true });
+    ensure(result?.job, 422, 'Add learning materials before retrying.');
+    if (result.job.status === 'PENDING' && process.env.NODE_ENV === 'test') {
+      await processJobById(result.job.id, { retryDelayMs: 5 });
+    }
+    res.json(await db.contentProcessingJob.findUnique({ where: { id: result.job.id } }));
+    return;
+  }
 
   const updated = await db.contentProcessingJob.update({
     where: { id: job.id },
@@ -353,12 +365,19 @@ assessmentsRouter.post('/assessments/:id/publish', admin, route(async (req, res)
   const published = await serializable(async tx => {
     const target = await tx.quiz.findFirst({
       where: { id: assessmentId, lesson: { module: { course: courseScope(user) } } },
-      include: { _count: { select: { questions: true } } },
+      include: { _count: { select: { questions: true } }, lesson: { select: { visible: true, publishedDayLearning: true } } },
     });
     ensure(target, 404, 'Assessment unavailable');
     ensure(target.status === 'READY', 409, 'Only validated READY assessments can be published.');
     ensure(target.generationSource !== 'AI_DAY' || target.preparedLesson, 409, 'Publish this assessment with its generated lesson from the course plan.');
     ensure(target._count.questions >= 2, 422, 'At least 2 validated questions are required before publishing.');
+    if (target.generationSource === 'AI_DAY' && !target.isPublished) {
+      const published = publishedDayLearningSchema.safeParse(target.lesson.publishedDayLearning).data;
+      ensure(target.lesson.visible && published?.assessmentId === target.id, 409, 'Publish this day and its assessment from the course generation plan.');
+      const count = await tx.question.count({ where: { quizId: target.id, revision: target.revision } });
+      const verified = await tx.questionSourceEvidence.count({ where: { question: { quizId: target.id, revision: target.revision } } });
+      ensure(count >= 2 && verified === count, 409, 'Regenerate this assessment to validate its source evidence before publishing.');
+    }
 
     // Archive active prior AI versions on the same lesson without altering their student attempts.
     if (target.generationSource !== 'MANUAL') {
@@ -449,6 +468,8 @@ assessmentsRouter.patch('/assessments/:id', admin, route(async (req, res) => {
     const existingPrepared = quiz.preparedLesson as Prisma.JsonObject | null;
     const meta = { ...changes, ...(preparedLesson && { preparedLesson: { ...existingPrepared, ...preparedLesson } }) };
     if (questions && quiz.generationSource === 'AI_DAY') {
+      const verified = await tx.questionSourceEvidence.count({ where: { question: { quizId: quiz.id, revision: quiz.revision } } });
+      ensure(!verified, 409, 'Regenerate the assessment to change its evidence-validated questions.');
       for (const question of questions) {
         ensure(question.questionType === 'MCQ' && question.options.length === 4 &&
           new Set(question.options.map(option => option.toLowerCase())).size === 4 && question.correct != null && question.correct < 4,

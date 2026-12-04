@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { CheckCircle2, Eye, Loader2, Play, RefreshCw, Rocket, Settings, Sparkles, Trash2, X, XCircle } from 'lucide-react';
 import {
@@ -278,10 +278,10 @@ export function LessonAutoAssessmentPanel({
     const items = query.state.data;
     return items?.some(j => ACTIVE_JOB_STATUSES.has(j.status)) ? 2500 : false;
   });
-  const assessmentsQuery = useData<AdminAssessmentItem[]>(assessmentsPath, true, () => {
-    const jobs = jobsQuery.data ?? [];
-    return jobs.some(j => ACTIVE_JOB_STATUSES.has(j.status)) ? 3000 : false;
-  });
+  const assessmentsQuery = useData<AdminAssessmentItem[]>(assessmentsPath);
+  useEffect(() => {
+    if (jobsQuery.data) void cache.invalidateQueries({ queryKey: [assessmentsPath], exact: true });
+  }, [assessmentsPath, cache, jobsQuery.data]);
 
   const refreshAll = () => {
     void cache.invalidateQueries({ queryKey: [jobsPath] });
@@ -413,9 +413,7 @@ export function LessonAutoAssessmentPanel({
                           <strong>{item.title}</strong>
                           <span className="tag">v{item.revision}</span>
                           <span className="tag">{item.generationSource}</span>
-                          <span className="tag">
-                            {archived ? 'Archived version' : item.isPublished ? 'Published' : 'Unpublished (Review)'}
-                          </span>
+                          <span className="tag">{archived ? 'Archived version' : item.isPublished ? 'Published' : item.status === 'READY' ? 'Validated draft' : 'Draft'}</span>
                         </div>
                         <small>
                           {item.lesson ? `Day ${item.lesson.day} · ${item.lesson.title} · ` : ''}
@@ -430,17 +428,18 @@ export function LessonAutoAssessmentPanel({
                         {attempts > 0 && (
                           <AssessmentSubmissionsDrawer assessmentId={item.id} />
                         )}
-                        {admin && !archived && (
+                        {admin && !archived && (item.generationSource !== 'AI_DAY' || item.isPublished) && (
                           <button
                             type="button"
                             className={item.isPublished ? 'button secondary' : 'button primary'}
-                            disabled={busyId === item.id}
+                            disabled={busyId === item.id || item.status !== 'READY'}
                             onClick={() => void publishToggle(item)}
                           >
                             {item.isPublished ? <XCircle size={14} /> : <Rocket size={14} />}
                             {item.isPublished ? ' Unpublish' : ' Publish assessment'}
                           </button>
                         )}
+                        {admin && !archived && !item.isPublished && item.generationSource === 'AI_DAY' && <small>Publish through the course generation plan.</small>}
                         {admin && !item.isPublished && attempts === 0 && (
                           <button
                             type="button"
@@ -639,7 +638,6 @@ export function AdminAssessmentQuickGenerator({ lessons, admin }: { lessons: Les
         <Status error={error} message={message} />
       </div>
 
-      <LessonAutoAssessmentPanel admin={admin} />
     </div>
   );
 }

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Sparkles } from 'lucide-react';
-import type { MaterialGenerationInput, MaterialGenerationOptions, PreparedLesson } from '../shared/day-learning';
+import type { DayGenerationPhases, MaterialGenerationInput, MaterialGenerationOptions, PreparedLesson } from '../shared/day-learning';
 import { send, useData, type AdminAssessmentItem, type Course } from './api';
 import { AssessmentPreviewModal } from './assessments-admin';
 import { Data, Empty, Meter, Status } from './ui';
@@ -11,10 +11,11 @@ type Job = {
   id: string; day: number; title: string; lessonId: string; moduleId: string; visible: boolean; progress: number;
   status: string; stageMessage: string; errorMessage: string | null; output: MaterialGenerationOptions['output'];
   assessmentId: string | null; assessment: { title: string; isPublished: boolean; archivedAt: string | null } | null;
+  phases?: DayGenerationPhases;
   sourceProgress: { id: string; name: string; status: string; error?: string }[];
   generationResult?: { lesson: PreparedLesson; learningObjectives: string[]; keyConcepts: string[] };
 };
-type Inventory = { course: { title: string; modules: { id: string; title: string }[] }; sources: Source[]; jobs: Job[] };
+type Inventory = { course: { title: string; modules: { id: string; title: string }[] }; sources: Source[]; jobs: Job[]; canPublish: boolean };
 
 const running = new Set(['PENDING', 'PROCESSING', 'EXTRACTING', 'GENERATING', 'VALIDATING']);
 const stages: Record<string, string> = {
@@ -23,6 +24,7 @@ const stages: Record<string, string> = {
   CANCELLED: 'Superseded', UPLOADED: 'Uploaded',
 };
 const outputLabels = { LEARNING: 'Learning content', ASSESSMENT: 'Assessment', BOTH: 'Learning content and assessment' };
+const phaseLabels = { PENDING: 'Waiting', RUNNING: 'Generating', READY: 'Ready for review', FAILED: 'Failed', SKIPPED: 'Not requested' };
 
 export function CourseMaterialGenerator({ courses, admin }: { courses: Course[]; admin: boolean }) {
   const cache = useQueryClient();
@@ -34,6 +36,7 @@ export function CourseMaterialGenerator({ courses, admin }: { courses: Course[];
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [message, setMessage] = useState('');
+  const [submittedJobIds, setSubmittedJobIds] = useState<string[]>([]);
   const [preview, setPreview] = useState<AdminAssessmentItem | null>(null);
   const activeCourse = courses.find(course => course.id === courseId && !course.archived) ?? courses.find(course => !course.archived);
   const prefix = '/studio/courses/' + encodeURIComponent(activeCourse?.id ?? '');
@@ -58,9 +61,10 @@ export function CourseMaterialGenerator({ courses, admin }: { courses: Course[];
     const criteria = scope === 'FILE' ? { sourceId } : scope === 'DAY'
       ? { ...(targetType === 'module' || value ? { moduleId: value } : {}), ...(assignedDay && { day: Number(assignedDay) }) } : {};
     void run(async () => {
-      const result = await send<{ deduplicated: boolean }[]>(path, 'POST', { scope, output, language, ...criteria });
-      const started = result.filter(job => !job.deduplicated).length;
-      return started ? `Queued ${started} day${started === 1 ? '' : 's'} for generation.` : 'Unchanged materials already have a matching generation request.';
+      const result = await send<{ jobId: string | null }[]>(path, 'POST', { scope, output, language, ...criteria });
+      const ids = result.flatMap(job => job.jobId ? [job.jobId] : []);
+      setSubmittedJobIds(ids);
+      if (!ids.length) return 'No generation job was scheduled for these materials.';
     });
   }
 
@@ -76,7 +80,7 @@ export function CourseMaterialGenerator({ courses, admin }: { courses: Course[];
           <option value="FILE">Individual Uploaded File</option>
         </select></label>
         <label>Course<select aria-label="Course" value={activeCourse.id} onChange={event => {
-          setCourseId(event.target.value); setTarget(''); setSourceId(''); setMessage(''); setError('');
+          setCourseId(event.target.value); setTarget(''); setSourceId(''); setMessage(''); setError(''); setSubmittedJobIds([]);
         }}>{courses.filter(course => !course.archived).map(course => <option key={course.id} value={course.id}>{course.title}</option>)}</select></label>
         <label>Target language<select value={language} onChange={event => setLanguage(event.target.value as MaterialGenerationOptions['language'])}>
           <option value="auto">Auto (match source)</option><option>English</option><option>Telugu</option><option>Tenglish</option>
@@ -102,6 +106,11 @@ export function CourseMaterialGenerator({ courses, admin }: { courses: Course[];
           if (!latest.has(key)) latest.set(key, job);
         }
         const jobs = [...latest.values()];
+        const submitted = inventory.jobs.filter(job => submittedJobIds.includes(job.id));
+        const awaitingStatus = submitted.length < submittedJobIds.length;
+        const activeCount = submitted.filter(job => running.has(job.status)).length;
+        const failedCount = submitted.filter(job => ['FAILED', 'AWAITING_TRANSCRIPT'].includes(job.status)).length;
+        const readyCount = submitted.filter(job => job.status === 'READY').length;
         return <>
           {scope === 'DAY' && <label>Day or module<select value={target} onChange={event => setTarget(event.target.value)}>
             <option value="">Select a day or module</option>
@@ -120,6 +129,9 @@ export function CourseMaterialGenerator({ courses, admin }: { courses: Course[];
             <button type="button" className="button secondary" disabled={blocked} onClick={() => generate('ASSESSMENT')}>Generate Assessment</button>
             <button type="button" className="button primary" disabled={blocked} onClick={() => generate('BOTH')}>Generate Both</button>
           </div>
+          {activeCount > 0 && <p role="status">Generation in progress for {activeCount} {activeCount === 1 ? 'day' : 'days'}.</p>}
+          {failedCount > 0 && <Status error={`Generation failed for ${failedCount} ${failedCount === 1 ? 'day' : 'days'}. Review the job below and retry.`} />}
+          {readyCount > 0 && <p role="status">Generated and validated {readyCount} {readyCount === 1 ? 'day' : 'days'}.</p>}
           <details>
             <summary>Discovered materials ({inventory.sources.length})</summary>
             <ul>{inventory.sources.map(source => <li key={source.id}>
@@ -133,6 +145,12 @@ export function CourseMaterialGenerator({ courses, admin }: { courses: Course[];
               <p>{outputLabels[job.output]} · {job.visible && job.assessment?.isPublished ? 'Published' : stages[job.status] || job.status}</p>
               <Meter value={job.progress} />
               {job.stageMessage && <p>{job.stageMessage}</p>}
+              {job.phases && <ul>
+                {([['Learning content', job.phases.learning], ['Assessment', job.phases.assessment]] as const)
+                  .filter(([, phase]) => phase.status !== 'SKIPPED').map(([label, phase]) => <li key={label}>
+                    {label} · {phaseLabels[phase.status]}{phase.error && ` · ${phase.error}`}
+                  </li>)}
+              </ul>}
               {job.errorMessage && <Status error={job.errorMessage} />}
               {job.sourceProgress.length > 0 && <ul>{job.sourceProgress.map(source => <li key={source.id}>
                 {source.name} · {stages[source.status] || source.status}{source.error && ` · ${source.error}`}
@@ -150,12 +168,12 @@ export function CourseMaterialGenerator({ courses, admin }: { courses: Course[];
                   setPreview(await send<AdminAssessmentItem>('/studio/assessments/' + job.assessmentId, 'GET'));
                 })}>Preview assessment</button>}
                 {!running.has(job.status) && <button type="button" className="button secondary" disabled={busy} onClick={() => void run(async () => {
-                  await send('/studio/material-generation/jobs/' + job.id + '/retry', 'POST');
-                  return 'Generation queued.';
+                  const result = await send<{ id: string }>('/studio/material-generation/jobs/' + job.id + '/retry', 'POST');
+                  setSubmittedJobIds([result.id]);
                 })}>{job.status === 'READY' ? 'Regenerate' : 'Retry processing'}</button>}
               </div>
             </article>)}
-            {admin && <button type="button" className="button primary" disabled={busy || !jobs.some(job => job.status === 'READY' && job.assessmentId)}
+            {admin && <button type="button" className="button primary" disabled={busy || awaitingStatus || !inventory.canPublish}
               onClick={() => void run(async () => {
                 await send(prefix + '/day-learning/publish', 'POST');
                 return 'Generated days and assessments published.';
